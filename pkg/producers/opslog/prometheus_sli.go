@@ -16,13 +16,20 @@ import (
 
 // SLICollectorConfig holds configuration for the SLI collector.
 type SLICollectorConfig struct {
-	// StaleTTL is the duration after which a series with no updates is reaped entirely.
-	// This prevents unbounded growth from tenants with no traffic.
+	// StaleTTL is the duration after which a series with no updates stops
+	// being emitted and is reaped from memory. This prevents unbounded
+	// growth from tenants with no traffic.
 	StaleTTL time.Duration
 	// ReapInterval controls how often the reaper goroutine runs. Defaults to StaleTTL/4.
 	ReapInterval time.Duration
 	// Region is the deployment region label (e.g. "eu-de-1").
 	Region string
+	// ErrorCodeAllowlist is the set of RGW error codes (e.g. "InternalError",
+	// "ServiceUnavailable") whose 5xx responses count against the availability
+	// SLO (status_class "5xx"). 5xx responses with any other code are routed to
+	// the "excluded_5xx" class. Empty/nil falls back to
+	// defaultSLIErrorCodeAllowlist.
+	ErrorCodeAllowlist []string
 }
 
 // sliCounterKey uniquely identifies a label combination for the SLI counter metric.
@@ -68,12 +75,13 @@ type sliCollector struct {
 	counters map[sliCounterKey]*sliCounterState
 	latency  map[sliLatencyKey]*sliLatencyState
 
-	config        SLICollectorConfig
-	counterDesc   *prometheus.Desc
-	histogramDesc *prometheus.Desc
-	reapedDesc    *prometheus.Desc
-	reapedTotal   atomic.Uint64
-	stopReaper    chan struct{}
+	config             SLICollectorConfig
+	errorCodeAllowlist map[string]struct{}
+	counterDesc        *prometheus.Desc
+	histogramDesc      *prometheus.Desc
+	reapedDesc         *prometheus.Desc
+	reapedTotal        atomic.Uint64
+	stopReaper         chan struct{}
 }
 
 // globalSLICollector is the package-level instance used by observeSLI.
@@ -98,10 +106,16 @@ func newSLICollector(cfg SLICollectorConfig) *sliCollector {
 		cfg.Region = "unknown"
 	}
 
+	// Error-code allowlist normalization: trim entries, drop empties, and
+	// fall back to the default allowlist (InternalError, ServiceUnavailable)
+	// when nothing usable is configured.
+	allowlist := normalizeErrorCodeAllowlist(cfg.ErrorCodeAllowlist)
+
 	c := &sliCollector{
-		counters: make(map[sliCounterKey]*sliCounterState),
-		latency:  make(map[sliLatencyKey]*sliLatencyState),
-		config:   cfg,
+		counters:           make(map[sliCounterKey]*sliCounterState),
+		latency:            make(map[sliLatencyKey]*sliLatencyState),
+		config:             cfg,
+		errorCodeAllowlist: allowlist,
 		counterDesc: prometheus.NewDesc(
 			"radosgw_request_total",
 			"RGW data-plane requests for SLI/SLO evaluation, aggregated per tenant. Only data-plane operations (get, put, list, delete, head, multipart) are counted; control-plane ops (create_bucket, delete_bucket, ACL, policy, lifecycle, etc.) are excluded from both numerator and denominator.",
@@ -265,6 +279,13 @@ func (c *sliCollector) startReaper() {
 }
 
 // reap removes series that haven't been updated within StaleTTL.
+// Counters and latency histograms are both deleted outright. This is safe
+// for the documented AWS-method SLO: the monthly figure is computed from
+// per-5-minute interval rates recorded in Prometheus (sum_over_time/N), not
+// from a long-window increase() over the raw counters, and idle intervals
+// count as 0% error by definition. A tenant returning after an idle period
+// simply starts a fresh series; Prometheus marks the old one stale, so no
+// query observes a discontinuity.
 func (c *sliCollector) reap() {
 	now := time.Now()
 	var reaped uint64
