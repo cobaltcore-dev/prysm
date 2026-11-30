@@ -691,7 +691,12 @@ func init() {
 	opsLogCmd.Flags().BoolVar(&opsLogToStdout, "log-to-stdout", false, "Log operations to stdout instead of a file")
 	opsLogCmd.Flags().BoolVar(&opsLogPrettyPrint, "log-pretty-print", false, "Enable pretty printing for log output")
 	opsLogCmd.Flags().IntVar(&opsLogRetentionDays, "log-retention-days", 1, "Number of days to retain old log files")
-	opsLogCmd.Flags().Int64Var(&opsMaxLogFileSize, "max-log-file-size", 10, "Maximum log file size in MB before rotation (e.g., 10 for 10 MB)")
+	// Rotation is copytruncate against a file RadosGW is still appending to, so
+	// it can never be entirely lossless — rotating rarely is part of keeping the
+	// loss negligible. The old 10 MB default rotated several times per second on
+	// busy gateways (~20 MB/s of ops log), which cost a large share of all
+	// entries. 1 GB puts it closer to once a minute.
+	opsLogCmd.Flags().Int64Var(&opsMaxLogFileSize, "max-log-file-size", 1024, "Maximum log file size in MB before rotation (e.g., 1024 for 1 GB)")
 	opsLogCmd.Flags().BoolVar(&opsPromEnabled, "prometheus", false, "Enable Prometheus metrics")
 	opsLogCmd.Flags().IntVar(&opsPromPort, "prometheus-port", 8080, "Prometheus metrics port")
 	opsLogCmd.Flags().BoolVar(&opsIgnoreAnonymousRequests, "ignore-anonymous-requests", true, "Ignore anonymous requests (must remain enabled when --track-bucket-slo is used to prevent tenant='none' from polluting SLI metrics)")

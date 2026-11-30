@@ -48,6 +48,7 @@ func decodeOpsLogEntries(r io.Reader, handle func(raw json.RawMessage, entry *S3
 			if uerr := json.Unmarshal(raw, &entry); uerr != nil {
 				// Valid JSON but not our shape — skip this one entry (the decoder
 				// has already advanced past it) rather than dropping the stream.
+				opsLogEntriesSkipped.WithLabelValues("unmarshal").Inc()
 				opsLogParseErrLogger.warn(uerr, raw)
 				continue
 			}
@@ -79,6 +80,12 @@ func decodeOpsLogEntries(r io.Reader, handle func(raw json.RawMessage, entry *S3
 			}
 			return lastGood
 		}
+		// A resync discards everything up to the next newline. RGW emits one
+		// newline per flush batch rather than per entry, so this can cover
+		// several entries — the byte count is what bounds the loss, and the
+		// warning itself is rate-limited, so neither is a usable signal alone.
+		opsLogEntriesSkipped.WithLabelValues("resync").Inc()
+		opsLogBytesResynced.Add(float64(skipped))
 		opsLogParseErrLogger.warn(err, sample.bytes())
 		base += errOffset + skipped
 		lastGood = base

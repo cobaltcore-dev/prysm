@@ -59,6 +59,9 @@ func initPrometheusSettings(cfg *OpsLogConfig) {
 	// Register audit drop counters
 	registerAuditMetrics()
 
+	// Register ops-log intake health counters (skips, rotations, resyncs)
+	registerIntakeMetrics()
+
 	// Set up the global LatencyObs function
 	LatencyObs = latencyObs
 }

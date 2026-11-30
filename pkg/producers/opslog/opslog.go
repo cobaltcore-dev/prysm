@@ -132,7 +132,8 @@ func StartFileOpsLogger(cfg OpsLogConfig) {
 	startLogWatchLoop(cfg, nc, watcher, metrics, auditor)
 
 	if cfg.TruncateLogOnStart && cfg.LogFilePath != "" {
-		if err := rotateLogFile(cfg, watcher); err != nil {
+		// Explicit clean slate: archive whatever is there and start empty.
+		if err := rotateLogFile(cfg, watcher, cutWholeFile); err != nil {
 			log.Error().Err(err).Str("file", cfg.LogFilePath).Msg("Error rotating log file")
 		} else {
 			log.Info().Str("file", cfg.LogFilePath).Msg("Log file rotated successfully")
@@ -264,8 +265,11 @@ func processLogEntries(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watche
 	// reports the byte offset just past the last COMPLETE object, so a partial
 	// tail write is neither lost nor double-counted.
 	consumed := decodeOpsLogEntries(reader, func(raw json.RawMessage, logEntry *S3OperationLog) {
-		// Ignore anonymous requests if configured
+		// Ignore anonymous requests if configured. Counted, not silent: this
+		// filter is on by default and is the main reason prysm's request rate
+		// sits below RGW's own counters, so its size has to be observable.
 		if cfg.IgnoreAnonymousRequests && logEntry.User == "anonymous" {
+			opsLogEntriesSkipped.WithLabelValues("anonymous").Inc()
 			log.Trace().Str("user", logEntry.User).Msg("Skipping anonymous request")
 			return
 		}
@@ -342,8 +346,10 @@ func processLogEntries(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watche
 
 	newOffset := lastOffset + consumed
 
-	// Rotate log file if needed
-	rotateLogIfNeeded(cfg, watcher)
+	// Rotate if needed. Rotation compacts the file, so it dictates where the
+	// next pass must start: the returned offset is authoritative and must not be
+	// second-guessed from the file size later.
+	newOffset, _ = rotateLogIfNeeded(cfg, watcher, newOffset)
 	return newOffset, nil
 }
 

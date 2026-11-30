@@ -166,7 +166,7 @@ Rook sets the first four automatically. You only add `prysm-sidecar: "yes"`.
 The injected sidecar starts with these defaults:
 
 ```
-local-producer ops-log --log-file=/var/log/ceph/ops-log.log --max-log-file-size=10 --prometheus=true --prometheus-port=9090 -v=info
+local-producer ops-log --log-file=/var/log/ceph/ops-log.log --max-log-file-size=1024 --prometheus=true --prometheus-port=9090 -v=info
 ```
 
 To override behavior, create a Secret or ConfigMap and reference it via annotations.
@@ -202,7 +202,7 @@ metadata:
   namespace: rook-ceph
 data:
   LOG_FILE_PATH: "/var/log/ceph/ops-log.log"
-  MAX_LOG_FILE_SIZE: "10"
+  MAX_LOG_FILE_SIZE: "1024"
   PROMETHEUS_PORT: "9090"
   IGNORE_ANONYMOUS_REQUESTS: "true"
   TRACK_REQUESTS_PER_TENANT: "true"
@@ -360,7 +360,7 @@ other unmapped operations are published with the `unknown` action.
 |----------|-------------|---------|
 | `LOG_FILE_PATH` | RGW ops-log file path | |
 | `SOCKET_PATH` | Unix socket for live ops logs | |
-| `MAX_LOG_FILE_SIZE` | Max log file size (MB) before rotation | |
+| `MAX_LOG_FILE_SIZE` | Max log file size (MB) before rotation | `1024` |
 | `LOG_RETENTION_DAYS` | Days to keep rotated logs | |
 | `TRUNCATE_LOG_ON_START` | Rotate log at startup | `false` |
 | `PROMETHEUS_ENABLED` | Enable metrics endpoint | `false` |
