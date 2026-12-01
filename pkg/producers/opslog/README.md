@@ -55,12 +55,20 @@ prysm local-producer ops-log [flags]
 - `--nats-metrics-subject "rgw.s3.ops.aggregated.metrics"` - NATS subject for
   aggregated metrics.
 - `--log-to-stdout` - Enable logging operations to stdout.
-- `--log-retention-days 1` - Number of days to retain old log files.
+- `--log-retention-days 1` - Number of days to retain old log files. `0`
+  disables retention handling entirely: no rotation by age, and no sweep of
+  old archives.
 - `--max-log-file-size 1024` - Maximum log file size in MB before rotation. Keep
   this high: rotation is copytruncate against a file RadosGW is still appending
   to, so each rotation has a small unavoidable loss window. Rotating often (the
   old 10 MB default did so several times per second on busy gateways) loses a
-  large share of all entries.
+  large share of all entries. The volume must have room for a file this size.
+- `--archive-rotated-logs` - Keep a copy of the consumed log on rotation
+  (default **off**). The copy runs inside the rotation, so at a 1 GB limit it
+  duplicates a gigabyte of data, doubling the write load on the volume and
+  stalling the reader - and with it audit and NATS publishing - for as long as
+  it takes. Nothing in prysm reads the rotated files. With this off,
+  `--truncate-log-on-start` also keeps no copy of the log it discards.
 - `--prometheus` - Enable Prometheus metrics.
 - `--prometheus-port 8080` - Port for Prometheus metrics.
 - `--prometheus-interval 60` - Prometheus metrics update interval in seconds.
@@ -416,11 +424,20 @@ cannot be explained from Prometheus alone.
   malformed record.
 - **radosgw_opslog_rotations_total**: rotations performed, by `trigger`
   (`size`, `age`). Rotation is copytruncate against a file RadosGW is still
-  appending to, so a high rate here is itself a source of lost entries - keep
-  `--max-log-file-size` large enough that this stays rare.
+  appending to, so each one has a small unavoidable loss window - at most a
+  partial record, since compaction catches up with concurrent appends. A high
+  rate multiplies that, so keep `--max-log-file-size` large enough that
+  rotation stays rare.
 - **radosgw_opslog_rotations_skipped_total**: rotations that were due but
-  declined because nothing had been consumed yet. A rising value means the log
-  is growing faster than it is being drained.
+  declined, by `reason` - `nothing_consumed` (the whole file is still unread),
+  `tail_too_large` (the reader is far enough behind that compacting it would
+  lose more than waiting), or `offset_past_eof` (the file shrank underneath the
+  reader, so something else rotated it; prysm resets to the front on its next
+  pass rather than archiving a file nothing has read). In the first two cases the
+  log keeps growing until the reader catches up, so a rising value is the signal
+  that prysm is not draining the ops log fast enough. `offset_past_eof` instead
+  points at a second rotator - an OS `logrotate` rule on the same path - which
+  prysm cannot coordinate with and which should be removed.
 - **radosgw_opslog_bytes_archived_total**: bytes copied into rotated files.
 
 #### Reconciling with ceph_rgw_req

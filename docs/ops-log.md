@@ -361,6 +361,7 @@ other unmapped operations are published with the `unknown` action.
 | `LOG_FILE_PATH` | RGW ops-log file path | |
 | `SOCKET_PATH` | Unix socket for live ops logs | |
 | `MAX_LOG_FILE_SIZE` | Max log file size (MB) before rotation | `1024` |
+| `ARCHIVE_ROTATED_LOGS` | Keep a copy of the consumed log on rotation (costs I/O) | `false` |
 | `LOG_RETENTION_DAYS` | Days to keep rotated logs | |
 | `TRUNCATE_LOG_ON_START` | Rotate log at startup | `false` |
 | `PROMETHEUS_ENABLED` | Enable metrics endpoint | `false` |

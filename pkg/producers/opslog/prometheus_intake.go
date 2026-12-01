@@ -54,15 +54,48 @@ var (
 		[]string{"trigger"},
 	)
 
-	// opsLogRotationsSkipped counts rotations that were due but declined because
-	// the reader had not consumed anything yet — rotating then would discard
-	// unread entries. A rising value means the log is growing without being
-	// drained.
-	opsLogRotationsSkipped = prometheus.NewCounter(
+	// opsLogRotationsSkipped counts rotations that were due but declined,
+	// by reason:
+	//
+	//   nothing_consumed — the whole file is still unread; rotating would
+	//                      discard entries outright.
+	//   tail_too_large   — the reader is far enough behind that compacting would
+	//                      open a long window in which appended entries are lost.
+	//   offset_past_eof  — the file shrank under the reader (something else
+	//                      rotated it); rotating now would archive a file nothing
+	//                      has read. The reader resets to 0 on its next pass.
+	//
+	// Either way the log keeps growing until the reader catches up, so a rising
+	// value is the signal that prysm is not draining the ops log fast enough.
+	opsLogRotationsSkipped = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "radosgw_opslog_rotations_skipped_total",
-			Help: "Due rotations declined because no entries had been consumed yet",
+			Help: "Due rotations declined because the reader was behind, by reason",
 		},
+		[]string{"reason"},
+	)
+
+	// opsLogBytesDiscarded is the volume rotation threw away unread, by reason:
+	//
+	//   rotation_window    — appended between the last catch-up round and the
+	//                        truncate. Copytruncate cannot close this: nothing
+	//                        stops RGW appending in that window. The catch-up
+	//                        rounds shrink it, and this counter is what proves
+	//                        they did; without it the claim is unverifiable in
+	//                        production, which is the blindness that made the
+	//                        original shortfall so hard to attribute.
+	//   aborted_compaction — an I/O error stopped the move partway, so the tail
+	//                        beyond the write head could not be relocated.
+	//
+	// Both are measured from a stat taken just before the truncate, so they are
+	// lower bounds: anything RGW appends in the microseconds after it is also
+	// gone and uncounted. Divide by the mean entry size to read it as entries.
+	opsLogBytesDiscarded = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "radosgw_opslog_bytes_discarded_total",
+			Help: "Unread ops-log bytes discarded by rotation, by reason",
+		},
+		[]string{"reason"},
 	)
 
 	// opsLogBytesArchived is the volume written to rotated files.
@@ -80,6 +113,7 @@ func registerIntakeMetrics() {
 		opsLogBytesResynced,
 		opsLogRotations,
 		opsLogRotationsSkipped,
+		opsLogBytesDiscarded,
 		opsLogBytesArchived,
 	)
 }
