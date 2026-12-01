@@ -420,10 +420,11 @@ The `tenant` label is derived from the ops-log `user` field:
   `tenant` (e.g. `tenant="my-user"`). On such clusters the per-tenant SLOs are
   therefore effectively **per-S3-user SLOs** — one series set per S3 user.
 
-Anonymous requests never reach the SLI either way: with
-`IGNORE_ANONYMOUS_REQUESTS` enabled (the default, and required with
-`TRACK_BUCKET_SLO`), anonymous traffic is dropped before metrics are updated,
-so the fallback cannot pollute the SLI with anonymous series.
+Anonymous requests never reach the SLI: the anonymous ops-log filter
+(`IGNORE_ANONYMOUS_REQUESTS`, on by default) drops them before metrics are
+updated — and because that filter is optional, `observeSLI` additionally
+skips the anonymous user itself, so the fallback cannot pollute the SLI with
+a `tenant="anonymous"` series even when the filter is disabled.
 
 #### Stale Series Reaping
 

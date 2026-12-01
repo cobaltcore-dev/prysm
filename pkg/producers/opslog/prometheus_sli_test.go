@@ -74,8 +74,11 @@ func (c *sliCollector) backdateAllLastSeen(d time.Duration) {
 // Keystone (pure S3 / Local auth, e.g. Rook), where extractUserAndTenant
 // resolves every request to tenant="none", observeSLI falls back to the S3
 // user as the tenant so the SLI metrics are actually populated. Keystone-style
-// "user$tenant" users must keep their real tenant, and requests whose
-// operation is not SLI-classifiable must still be dropped.
+// "user$tenant" users must keep their real tenant, requests whose
+// operation is not SLI-classifiable must still be dropped, and anonymous
+// requests must not enter the SLI via the fallback even when the optional
+// IGNORE_ANONYMOUS_REQUESTS filter is disabled (observeSLI skips the
+// anonymous user itself).
 func TestObserveSLI_TenantFallbackForLocalAuth(t *testing.T) {
 	original := globalSLICollector
 	defer func() { globalSLICollector = original }()
@@ -117,6 +120,18 @@ func TestObserveSLI_TenantFallbackForLocalAuth(t *testing.T) {
 		TotalTime:  3,
 	}, "none")
 
+	// Anonymous request must not enter the SLI via the fallback: the
+	// IGNORE_ANONYMOUS_REQUESTS filter is optional, so observeSLI skips the
+	// anonymous user itself rather than recording tenant="anonymous".
+	observeSLI(S3OperationLog{
+		Bucket:     "ceph-loki",
+		User:       "anonymous",
+		Operation:  "get_obj",
+		URI:        "GET /ceph-loki/key HTTP/1.1",
+		HTTPStatus: "200",
+		TotalTime:  2,
+	}, "none")
+
 	counters := globalSLICollector.collectCounterMetrics()
 
 	// Local-auth request recorded under the S3 user as tenant.
@@ -137,10 +152,14 @@ func TestObserveSLI_TenantFallbackForLocalAuth(t *testing.T) {
 	if findCounterByLabels(counters, "my-user", "s3", "", "2xx") != nil {
 		t.Errorf("unclassifiable operation should not produce a series")
 	}
+	// Anonymous request must not create a series at all.
+	if findCounterByLabels(counters, "anonymous", "s3", "get", "2xx") != nil {
+		t.Errorf("anonymous request must not produce a SLI series")
+	}
 	for _, m := range counters {
 		for _, lp := range m.GetLabel() {
-			if lp.GetName() == "tenant" && lp.GetValue() == "none" {
-				t.Errorf("tenant=none series must never be emitted; got one for operation %s", m.GetLabel())
+			if lp.GetName() == "tenant" && (lp.GetValue() == "none" || lp.GetValue() == "anonymous") {
+				t.Errorf("tenant=%s series must never be emitted; got one for %s", lp.GetValue(), m.GetLabel())
 			}
 		}
 	}

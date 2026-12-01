@@ -268,7 +268,7 @@ func statusClass(status, errorCode string, allowlist map[string]struct{}) string
 
 // observeSLI records per-tenant SLI request count and latency metrics.
 // The SLI is keyed by tenant (not bucket), with protocol and operation labels.
-// Anonymous requests (tenant="none") are excluded from the SLI.
+// Anonymous requests are excluded from the SLI.
 func observeSLI(logEntry S3OperationLog, tenant string) {
 	if globalSLICollector == nil {
 		return
@@ -282,11 +282,15 @@ func observeSLI(logEntry S3OperationLog, tenant string) {
 	// On clusters without Keystone (pure S3 / Local auth, e.g. Rook), the
 	// ops-log user carries no "user$tenant" suffix, so extractUserAndTenant
 	// resolves every request to tenant="none" and the SLI would stay empty
-	// forever. Fall back to the (non-anonymous) S3 user as the tenant: the
-	// anonymous filter (IGNORE_ANONYMOUS_REQUESTS) already drops anonymous
-	// traffic before metrics are updated, so the fallback cannot pollute the
-	// SLI with anonymous series.
+	// forever. Fall back to the S3 user as the tenant — except for the
+	// anonymous user: the anonymous ops-log filter
+	// (IGNORE_ANONYMOUS_REQUESTS) is optional, so without this check
+	// anonymous traffic would reach the SLI as a tenant="anonymous" series
+	// in both numerator and denominator.
 	if tenant == "none" {
+		if logEntry.User == "anonymous" {
+			return
+		}
 		tenant = logEntry.User
 	}
 
