@@ -72,13 +72,13 @@ prysm local-producer ops-log [flags]
 - `--bucket-slo-reap-interval "6h"` - How often the background reaper runs to
   remove stale series from memory (default: `stale-ttl/4`, minimum `1m` —
   values below one minute are clamped).
-- `--bucket-slo-error-code-allowlist "InternalError,ServiceUnavailable"` -
+- `--bucket-slo-error-code-allowlist "InternalError,ServiceUnavailable,UnknownError"` -
   Comma-separated (or repeated) RGW error codes whose 5xx responses count
   against the availability SLO (`status_class="5xx"`). All other server errors
   (e.g. `NotImplemented`, `InsufficientCapacity`) are routed to
   `status_class="excluded_5xx"` and excluded from the SLO numerator.
-  Case-sensitive; defaults to the AWS S3 SLA error set
-  (`InternalError,ServiceUnavailable`).
+  Case-sensitive; defaults to the AWS S3 SLA error set plus RGW's unmapped-errno
+  catch-all (`InternalError,ServiceUnavailable,UnknownError`).
 - `--track-timeout-errors` - Enable tracking of timeout errors (408, 504, 598,
   499) for OSD issue detection.
 - `--track-errors-by-category` - Enable error categorization (timeout,
@@ -293,7 +293,7 @@ prysm local-producer ops-log \
 | `TRACK_BUCKET_SLO`                            | Track low-cardinality per-tenant SLI metrics (protocol/operation/status_class) for Prometheus SLOs. |
 | `BUCKET_SLO_STALE_TTL`                        | Duration after which idle SLI series are reaped (default: `24h`). |
 | `BUCKET_SLO_REAP_INTERVAL`                    | How often the reaper runs to remove stale series (default: `stale-ttl/4`, minimum `1m` — values below one minute are clamped). |
-| `BUCKET_SLO_ERROR_CODE_ALLOWLIST`             | Comma-separated RGW error codes whose 5xx responses count against the availability SLO (default: `InternalError,ServiceUnavailable`; case-sensitive). |
+| `BUCKET_SLO_ERROR_CODE_ALLOWLIST`             | Comma-separated RGW error codes whose 5xx responses count against the availability SLO (default: `InternalError,ServiceUnavailable,UnknownError`; case-sensitive). |
 | `REGION`                                      | Deployment region label for SLI metrics (optional; defaults to `unknown`). |
 
 ## Metrics Collected
@@ -508,7 +508,7 @@ Notes:
   (errnos with no mapping in `set_req_state_err`) *is* in the default
   allowlist: it is the closest RGW analogue to AWS `InternalError`, and
   clients see a 500, so excluding it would hide unmapped-errno failures from
-  the SLO while the error budget stays untouched. To keep the strict AWS
+  the SLO while the error budget stays untouched. To use the strict AWS
   two-code set, configure
   `--bucket-slo-error-code-allowlist "InternalError,ServiceUnavailable"`.
   Review the allowlist when upgrading RGW — new error codes default to

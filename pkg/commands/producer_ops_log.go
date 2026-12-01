@@ -740,7 +740,7 @@ func init() {
 	// Bucket SLO collector tuning flags
 	opsLogCmd.Flags().StringVar(&opsBucketSLOStaleTTL, "bucket-slo-stale-ttl", "24h", "Duration after which idle tenant SLI series are reaped")
 	opsLogCmd.Flags().StringVar(&opsBucketSLOReapInterval, "bucket-slo-reap-interval", "", "How often the SLI reaper runs (default: stale-ttl/4, minimum 1m — values below one minute are clamped)")
-	opsLogCmd.Flags().StringSliceVar(&opsBucketSLOErrorCodeAllowlist, "bucket-slo-error-code-allowlist", []string{"InternalError", "ServiceUnavailable"}, "Comma-separated (or repeated) RGW error codes whose 5xx responses count against the availability SLO; all other server errors (e.g. NotImplemented, InsufficientCapacity) are excluded (status_class excluded_5xx). Case-sensitive")
+	opsLogCmd.Flags().StringSliceVar(&opsBucketSLOErrorCodeAllowlist, "bucket-slo-error-code-allowlist", []string{"InternalError", "ServiceUnavailable", "UnknownError"}, "Comma-separated (or repeated) RGW error codes whose 5xx responses count against the availability SLO; all other server errors (e.g. NotImplemented, InsufficientCapacity) are excluded (status_class excluded_5xx). Case-sensitive")
 
 	existingOpsLogPreRunE := opsLogCmd.PreRunE
 	opsLogCmd.PreRunE = func(cmd *cobra.Command, args []string) error {

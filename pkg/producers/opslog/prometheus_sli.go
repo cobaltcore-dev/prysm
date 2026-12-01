@@ -100,6 +100,10 @@ type sliCollector struct {
 var globalSLICollector *sliCollector
 
 func newSLICollector(cfg SLICollectorConfig) *sliCollector {
+	if cfg.StaleTTL <= 0 {
+		cfg.StaleTTL = 24 * time.Hour
+	}
+
 	// Reap interval normalization:
 	//   - unset (0) → defaults to StaleTTL/4
 	//   - clamped to a minimum of one minute so the reaper can never spin

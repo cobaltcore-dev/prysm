@@ -665,6 +665,12 @@ func TestSLICollector_StaleSeriesNotEmitted(t *testing.T) {
 	assert.Nil(t, sliAfter, "Stale SLI counter should not be emitted")
 }
 
+func TestNewSLICollector_DefaultsNonPositiveStaleTTL(t *testing.T) {
+	collector := newSLICollector(SLICollectorConfig{})
+
+	assert.Equal(t, 24*time.Hour, collector.config.StaleTTL)
+}
+
 func TestSLICollector_Reap(t *testing.T) {
 	// Staleness is forced by rewinding lastSeen past the TTL instead of
 	// sleeping on wall-clock time (see backdateAllLastSeen).
