@@ -391,14 +391,16 @@ func TestStatusClass(t *testing.T) {
 
 		// Allowlisted backend errors count against the availability SLO.
 		// ERR_INTERNAL_ERROR → 500 InternalError; ERR_SERVICE_UNAVAILABLE and
-		// EBUSY both → 503 ServiceUnavailable (rgw_http_s3_errors).
+		// EBUSY both → 503 ServiceUnavailable (rgw_http_s3_errors). RGW's
+		// catch-all UnknownError (unmapped errnos in set_req_state_err) is
+		// also allowlisted: clients see a 500, so it must burn budget.
 		{name: "internal error", status: "500", errorCode: "InternalError", expected: "5xx"},
 		{name: "s3 backend unavailable", status: "503", errorCode: "ServiceUnavailable", expected: "5xx"},
+		{name: "rgw catch-all unknown error", status: "500", errorCode: "UnknownError", expected: "5xx"},
 
 		// Non-allowlisted server errors are visible but excluded from the SLO.
 		{name: "not implemented", status: "501", errorCode: "NotImplemented", expected: "excluded_5xx"},
 		{name: "insufficient capacity", status: "507", errorCode: "InsufficientCapacity", expected: "excluded_5xx"},
-		{name: "rgw catch-all unknown error", status: "500", errorCode: "UnknownError", expected: "excluded_5xx"},
 
 		// Fail-safe: RGW always logs an error_code for failed requests
 		// (rgw_log.cc), so an empty code means degraded telemetry — counted,
@@ -438,14 +440,15 @@ func TestStatusClass_CustomAllowlist(t *testing.T) {
 }
 
 func TestNormalizeErrorCodeAllowlist(t *testing.T) {
-	// nil/empty → default allowlist (InternalError, ServiceUnavailable)
+	// nil/empty → default allowlist (InternalError, ServiceUnavailable, UnknownError)
 	def := normalizeErrorCodeAllowlist(nil)
-	assert.Len(t, def, 2)
+	assert.Len(t, def, 3)
 	assert.Contains(t, def, "InternalError")
 	assert.Contains(t, def, "ServiceUnavailable")
+	assert.Contains(t, def, "UnknownError")
 
 	// only blank entries → default allowlist
-	assert.Len(t, normalizeErrorCodeAllowlist([]string{"", "  "}), 2)
+	assert.Len(t, normalizeErrorCodeAllowlist([]string{"", "  "}), 3)
 
 	// entries are trimmed, matching is case-sensitive (RGW codes are CamelCase)
 	custom := normalizeErrorCodeAllowlist([]string{" InternalError ", "", "UnknownError"})
@@ -592,9 +595,10 @@ func TestMetricsUpdate_TrackBucketSLO_Allowlist(t *testing.T) {
 }
 
 func TestMetricsUpdate_TrackBucketSLO_DefaultAllowlist(t *testing.T) {
-	// Default allowlist (no ErrorCodeAllowlist configured): InternalError and
-	// ServiceUnavailable count; NotImplemented/InsufficientCapacity/UnknownError
-	// are excluded; a missing error_code fails safe into "5xx".
+	// Default allowlist (no ErrorCodeAllowlist configured): InternalError,
+	// ServiceUnavailable and UnknownError count; NotImplemented and
+	// InsufficientCapacity are excluded; a missing error_code fails safe
+	// into "5xx".
 	prev := globalSLICollector
 	globalSLICollector = newSLICollector(SLICollectorConfig{
 		StaleTTL: 24 * time.Hour,
@@ -615,7 +619,7 @@ func TestMetricsUpdate_TrackBucketSLO_DefaultAllowlist(t *testing.T) {
 		{"empty error code fails safe", "500", "", "5xx"},
 		{"not implemented excluded", "501", "NotImplemented", "excluded_5xx"},
 		{"insufficient capacity excluded", "507", "InsufficientCapacity", "excluded_5xx"},
-		{"unknown error excluded", "500", "UnknownError", "excluded_5xx"},
+		{"unknown error counted", "500", "UnknownError", "5xx"},
 	}
 
 	for _, tc := range cases {

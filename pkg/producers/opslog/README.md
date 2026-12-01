@@ -402,7 +402,7 @@ prysm local-producer ops-log \
 
 | Metric Name                                   | Type      | Labels                                                      | Description                                                        |
 |-----------------------------------------------|-----------|-------------------------------------------------------------|--------------------------------------------------------------------|
-| `radosgw_request_total`                     | Counter   | `tenant`, `protocol`, `operation`, `status_class`, `region` | Per-tenant SLI request counter for object level data-plane operations (get/put/list/delete/head/multipart), with protocol label (`s3`/`swift`). `status_class` values: `1xx, 2xx, 3xx, 4xx, throttled, 5xx, excluded_5xx, unknown`. The `5xx` class is an **error-code allowlist**: only requests whose ops-log `error_code` is in the allowlist (default: `InternalError`, `ServiceUnavailable` — the AWS S3 SLA error set) count against the availability SLO. Throttling (S3 `503 SlowDown`, Swift `498`, HTTP `429`) goes to `throttled`; all other server errors (e.g. `501 NotImplemented`, `507 InsufficientCapacity`, RGW's catch-all `UnknownError`) go to `excluded_5xx` — visible in the metric but excluded from the SLO numerator. Use `radosgw_requests_total` (below) as the SLO **denominator**, not a `sum` of this metric over `status_class`. |
+| `radosgw_request_total`                     | Counter   | `tenant`, `protocol`, `operation`, `status_class`, `region` | Per-tenant SLI request counter for object level data-plane operations (get/put/list/delete/head/multipart), with protocol label (`s3`/`swift`). `status_class` values: `1xx, 2xx, 3xx, 4xx, throttled, 5xx, excluded_5xx, unknown`. The `5xx` class is an **error-code allowlist**: only requests whose ops-log `error_code` is in the allowlist (default: `InternalError`, `ServiceUnavailable` — the AWS S3 SLA error set — plus RGW's catch-all `UnknownError`) count against the availability SLO. Throttling (S3 `503 SlowDown`, Swift `498`, HTTP `429`) goes to `throttled`; all other server errors (e.g. `501 NotImplemented`, `507 InsufficientCapacity`) go to `excluded_5xx` — visible in the metric but excluded from the SLO numerator. Use `radosgw_requests_total` (below) as the SLO **denominator**, not a `sum` of this metric over `status_class`. |
 | `radosgw_requests_total`                    | Counter   | `tenant`, `protocol`, `operation`, `region`                 | **SLO denominator.** Total data-plane requests per tenant/protocol/operation, advanced on every request regardless of `status_class`. A single per-group series, so (unlike summing `radosgw_request_total` over `status_class`) it never has a lazy-creation gap when one status class goes idle and resumes — which would otherwise make `increase()` miss a resumed success burst and spike the error rate toward 100%. |
 | `radosgw_request_duration_seconds`          | Histogram | `tenant`, `protocol`, `operation`, `region`                 | Latency histogram (7 fixed buckets: 0.05, 0.1, 0.5, 1, 5, 30, +Inf) for SLO evaluation. |
 | `radosgw_sli_stale_series_reaped_total`     | Counter   | *(none)*                                                    | Total number of stale SLI series that have been reaped by the background reaper. |
@@ -479,7 +479,8 @@ counted as 0% error**. The numerator is backend errors only, selected by an
 The AWS S3 SLA counts only error status `InternalError` and
 `ServiceUnavailable` — not `SlowDown`, `NotImplemented`, or capacity errors.
 prysm implements this via the ops-log `error_code` field, which RGW writes for
-every failed request (`rgw_log.cc`):
+every failed request (`rgw_log.cc`), and additionally counts `UnknownError`,
+RGW's catch-all for unmapped errnos (see the note below):
 
 | Ops-log `error_code`        | HTTP | RGW source                                   | `status_class`  | Counts against SLO |
 |-----------------------------|------|----------------------------------------------|-----------------|--------------------|
@@ -489,7 +490,7 @@ every failed request (`rgw_log.cc`):
 | `Rate Limited` (Swift)      | 498  | `ERR_RATE_LIMITED` on the Swift endpoint      | `throttled`     | no                 |
 | `NotImplemented`            | 501  | `ERR_NOT_IMPLEMENTED`                         | `excluded_5xx`  | no                 |
 | `InsufficientCapacity`      | 507  | `EDQUOT` / `ENOSPC` (quota / no space)        | `excluded_5xx`  | no                 |
-| `UnknownError`              | 500  | RGW catch-all for unmapped errnos             | `excluded_5xx`  | no (see note)      |
+| `UnknownError`              | 500  | RGW catch-all for unmapped errnos             | `5xx`           | yes (see note)     |
 | *(empty)*                   | 5xx  | — (RGW always logs a code for failures)       | `5xx`           | yes (fail-safe)    |
 
 Notes:
@@ -502,10 +503,13 @@ Notes:
   excluded. RGW always logs a code for failed requests, so an empty code means
   degraded telemetry (e.g. log-format drift after an RGW upgrade) — missing
   data must never look like availability.
-- **`UnknownError` caveat**: RGW's catch-all for unclassifiable internal
-  errors is *not* in the default allowlist (the AWS definition names exactly
-  two codes). If you want novel/unmapped internal errors counted, add it:
-  `--bucket-slo-error-code-allowlist "InternalError,ServiceUnavailable,UnknownError"`.
+- **`UnknownError`**: RGW's catch-all for unclassifiable internal errors
+  (errnos with no mapping in `set_req_state_err`) *is* in the default
+  allowlist: it is the closest RGW analogue to AWS `InternalError`, and
+  clients see a 500, so excluding it would hide unmapped-errno failures from
+  the SLO while the error budget stays untouched. To keep the strict AWS
+  two-code set, configure
+  `--bucket-slo-error-code-allowlist "InternalError,ServiceUnavailable"`.
   Review the allowlist when upgrading RGW — new error codes default to
   `excluded_5xx` until added.
 - **Visibility**: `excluded_5xx` keeps non-SLA server errors observable

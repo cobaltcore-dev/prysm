@@ -119,8 +119,8 @@ func newSLICollector(cfg SLICollectorConfig) *sliCollector {
 	}
 
 	// Error-code allowlist normalization: trim entries, drop empties, and
-	// fall back to the default allowlist (InternalError, ServiceUnavailable)
-	// when nothing usable is configured.
+	// fall back to the default allowlist (InternalError, ServiceUnavailable,
+	// UnknownError) when nothing usable is configured.
 	allowlist := normalizeErrorCodeAllowlist(cfg.ErrorCodeAllowlist)
 
 	c := &sliCollector{

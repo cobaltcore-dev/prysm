@@ -180,8 +180,12 @@ func toAbsPath(target string) string {
 
 // defaultSLIErrorCodeAllowlist is the default set of RGW error codes whose
 // requests count against the availability SLO (status_class "5xx"). It mirrors
-// the AWS S3 SLA error definition verbatim: only InternalError and
-// ServiceUnavailable are errors for SLA purposes.
+// the AWS S3 SLA error definition — InternalError and ServiceUnavailable are
+// the SLA error codes — plus "UnknownError": when set_req_state_err
+// (rgw_common.cc) maps an errno to no specific code, RGW logs
+// err_code=UnknownError with http_ret=500, making it the closest RGW analogue
+// to AWS InternalError. Excluding it would let a burst of unmapped-errno 500s
+// burn no error budget while clients still see 500s.
 //
 // Notably absent (and therefore excluded from the SLO numerator):
 //   - "SlowDown"            — S3 throttling (503), routed to the "throttled" class
@@ -189,15 +193,12 @@ func toAbsPath(target string) string {
 //     backend availability failure
 //   - "InsufficientCapacity" — 507 (EDQUOT/ENOSPC), tenant quota or cluster
 //     capacity exhaustion; not a service-side fault in the SLA sense
-//   - "UnknownError"        — RGW's catch-all for unmapped errnos (see the
-//     fallback in set_req_state_err, rgw_common.cc); add it to the allowlist
-//     if you want unclassifiable internal errors counted too
 //
 // RGW protocol tables share these code strings: Swift requests fall through
 // rgw_http_swift_errors to rgw_http_s3_errors for every 5xx errno, so one
 // allowlist covers both protocols (only ERR_RATE_LIMITED differs: Swift
 // returns 498 "Rate Limited", handled by the throttled class via status).
-var defaultSLIErrorCodeAllowlist = []string{"InternalError", "ServiceUnavailable"}
+var defaultSLIErrorCodeAllowlist = []string{"InternalError", "ServiceUnavailable", "UnknownError"}
 
 // normalizeErrorCodeAllowlist converts a configured allowlist into a lookup
 // set. Entries are whitespace-trimmed and empty entries are dropped; an empty
@@ -226,14 +227,15 @@ func normalizeErrorCodeAllowlist(codes []string) map[string]struct{} {
 //   - "throttled": 429, Swift 498, and S3 503 + "SlowDown" (RGW rate_limit()
 //     and the dmclock scheduler). Never counts against availability.
 //   - "5xx": server errors whose error_code is in the allowlist (default:
-//     InternalError, ServiceUnavailable — the AWS S3 SLA error set). Also a
+//     InternalError, ServiceUnavailable, UnknownError — the AWS S3 SLA error
+//     set plus RGW's catch-all for unmapped errnos). Also a
 //     5xx with an *empty* error_code: RGW always logs a code for failed
 //     requests (rgw_log.cc), so an empty code means degraded telemetry, not a
 //     success — it is counted to fail safe rather than let missing data look
 //     like availability.
 //   - "excluded_5xx": server errors whose error_code is NOT in the allowlist
-//     (NotImplemented 501, InsufficientCapacity 507, UnknownError, future
-//     codes). Visible in the metric but excluded from the SLO numerator.
+//     (NotImplemented 501, InsufficientCapacity 507, future codes). Visible
+//     in the metric but excluded from the SLO numerator.
 //   - "1xx"…"4xx", "unknown": as before.
 func statusClass(status, errorCode string, allowlist map[string]struct{}) string {
 	switch {
