@@ -634,8 +634,11 @@ func TestMetricsUpdate_TrackBucketSLO_DefaultAllowlist(t *testing.T) {
 }
 
 func TestSLICollector_StaleSeriesNotEmitted(t *testing.T) {
+	// StaleTTL is far longer than the test runtime so the active-phase
+	// assertion below can never flake on a slow runner; staleness is forced
+	// afterwards by rewinding lastSeen past the TTL (backdateAllLastSeen).
 	collector := newSLICollector(SLICollectorConfig{
-		StaleTTL: 1 * time.Millisecond, // very short for testing
+		StaleTTL: 24 * time.Hour,
 	})
 	prev := globalSLICollector
 	globalSLICollector = collector
@@ -649,8 +652,8 @@ func TestSLICollector_StaleSeriesNotEmitted(t *testing.T) {
 	sliBefore := findCounterByLabels(countersBefore, "t1", "s3", "get", "2xx")
 	assert.NotNil(t, sliBefore, "SLI counter should be emitted while active")
 
-	// Wait for the series to become stale
-	time.Sleep(5 * time.Millisecond)
+	// Age the series past StaleTTL without sleeping on wall-clock time
+	collector.backdateAllLastSeen(25 * time.Hour)
 
 	// Collect — stale series should not be emitted
 	countersAfter := collector.collectCounterMetrics()
@@ -659,8 +662,10 @@ func TestSLICollector_StaleSeriesNotEmitted(t *testing.T) {
 }
 
 func TestSLICollector_Reap(t *testing.T) {
+	// Staleness is forced by rewinding lastSeen past the TTL instead of
+	// sleeping on wall-clock time (see backdateAllLastSeen).
 	collector := newSLICollector(SLICollectorConfig{
-		StaleTTL: 1 * time.Millisecond,
+		StaleTTL: 24 * time.Hour,
 	})
 	prev := globalSLICollector
 	globalSLICollector = collector
@@ -678,8 +683,8 @@ func TestSLICollector_Reap(t *testing.T) {
 	counters := collector.seriesCount()
 	assert.Equal(t, 8, counters, "Should have 8 status-class counter series (2 observed + 2×3 baselines)")
 
-	// Wait for series to become stale, then reap
-	time.Sleep(5 * time.Millisecond)
+	// Age the series past StaleTTL without sleeping on wall-clock time, then reap
+	collector.backdateAllLastSeen(25 * time.Hour)
 	collector.reap()
 
 	counters = collector.seriesCount()
@@ -791,7 +796,7 @@ func TestSLICollector_BaselineExportedAndStaleInLockstep(t *testing.T) {
 	// tenant+operation — the Collect() staleness filter keys off lastSeen,
 	// which observeCounter refreshes for the baselines in lockstep with the
 	// observed class, so no separate activity policy is needed in Collect().
-	collector := newSLICollector(SLICollectorConfig{StaleTTL: 10 * time.Millisecond})
+	collector := newSLICollector(SLICollectorConfig{StaleTTL: 24 * time.Hour})
 	prev := globalSLICollector
 	globalSLICollector = collector
 	t.Cleanup(func() { globalSLICollector = prev })
@@ -808,8 +813,9 @@ func TestSLICollector_BaselineExportedAndStaleInLockstep(t *testing.T) {
 		"5xx baseline must be exported at zero")
 
 	// After the tenant+op goes stale, the baseline is filtered out in lockstep
-	// with the observed class (not left dangling).
-	time.Sleep(15 * time.Millisecond)
+	// with the observed class (not left dangling). Staleness is forced by
+	// rewinding lastSeen on every series past StaleTTL — no wall-clock sleep.
+	collector.backdateAllLastSeen(25 * time.Hour)
 	stale := collector.collectCounterMetrics()
 	assert.Nil(t, findCounterByLabels(stale, "t1", "s3", "get", "2xx"),
 		"stale 2xx counter must not be emitted")
@@ -849,7 +855,7 @@ func TestSLICollector_ResumedSuccessAfterIdleIsCounted(t *testing.T) {
 	// The dedicated radosgw_requests_total denominator fixes this: it advances
 	// on EVERY request, so it is never reaped while the tenant is active and a
 	// resumed success burst is always measurable.
-	collector := newSLICollector(SLICollectorConfig{StaleTTL: 20 * time.Millisecond})
+	collector := newSLICollector(SLICollectorConfig{StaleTTL: 24 * time.Hour})
 	prev := globalSLICollector
 	globalSLICollector = collector
 	t.Cleanup(func() { globalSLICollector = prev })
@@ -864,7 +870,7 @@ func TestSLICollector_ResumedSuccessAfterIdleIsCounted(t *testing.T) {
 	// is refreshed by that continued traffic and must NOT be reaped.
 	collector.mu.Lock()
 	collector.counters[sliCounterKey{Tenant: "t1", Protocol: "s3", Operation: "get", StatusClass: "2xx"}].lastSeen =
-		time.Now().Add(-time.Hour)
+		time.Now().Add(-25 * time.Hour)
 	collector.mu.Unlock()
 	collector.observeCounter("t1", "s3", "get", "4xx") // keeps tenant+op active
 	collector.reap()

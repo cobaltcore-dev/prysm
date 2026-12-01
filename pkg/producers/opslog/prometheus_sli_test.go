@@ -49,6 +49,27 @@ func findCounterByLabels(metrics []*dto.Metric, tenant, protocol, operation, sta
 	return nil
 }
 
+// backdateAllLastSeen is a test helper that rewinds lastSeen on every tracked
+// series (status-class counters, request denominators, latency histograms) by
+// d, simulating an idle period deterministically. Tests that forced staleness
+// with a sub-10ms StaleTTL plus time.Sleep could flake on loaded CI runners:
+// when more than StaleTTL elapsed between observeCounter and the "still
+// active" assertion, the active-phase check failed before the intended
+// staleness check was ever reached.
+func (c *sliCollector) backdateAllLastSeen(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, state := range c.counters {
+		state.lastSeen = state.lastSeen.Add(-d)
+	}
+	for _, state := range c.requests {
+		state.lastSeen = state.lastSeen.Add(-d)
+	}
+	for _, state := range c.latency {
+		state.lastSeen = state.lastSeen.Add(-d)
+	}
+}
+
 // TestObserveSLI_TenantFallbackForLocalAuth verifies that on clusters without
 // Keystone (pure S3 / Local auth, e.g. Rook), where extractUserAndTenant
 // resolves every request to tenant="none", observeSLI falls back to the S3
