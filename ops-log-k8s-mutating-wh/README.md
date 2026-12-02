@@ -63,7 +63,7 @@ If this label is not set, the webhook will not modify the deployment.
   - **Image**: Defined by `SIDECAR_IMAGE` environment variable.
   - **Args**:
     ```sh
-    local-producer ops-log --log-file=/var/log/ceph/ops-log.log --max-log-file-size=10 --prometheus=true --prometheus-port=9090 -v=info
+    local-producer ops-log --log-file=/var/log/ceph/ops-log.log --prometheus=true --prometheus-port=9090 -v=info
     ```
   - **Ports**:
     - `9090/TCP` (Prometheus metrics endpoint)
@@ -89,6 +89,22 @@ The webhook supports injecting **environment variables** into the Prysm sidecar
 using either a **Secret** or a **ConfigMap**.  This allows each RADOSGW
 deployment to customize the sidecar's behavior independently.
 
+> **Environment variables override the injected args.** The sidecar applies its
+> command-line flags first and then overwrites any setting that has a matching
+> environment variable, so `MAX_LOG_FILE_SIZE` in the Secret or ConfigMap wins
+> over the webhook's arguments. That also means a stale value here cannot be
+> corrected by changing the webhook - the Secret or ConfigMap has to be updated
+> too.
+
+> **Sizing `/var/log/ceph`.** `MAX_LOG_FILE_SIZE` is in MB, and prysm lets the
+> ops log grow to that size before rotating it. At the default of 1024 the
+> sidecar needs a gigabyte available on the Rook-managed log volume, which is
+> node storage shared with the RGW daemon's own logs. Set a smaller value if the
+> node cannot spare it - but not so small that prysm rotates constantly, because
+> each rotation drops whatever RADOSGW appends during it. Watch
+> `radosgw_opslog_bytes_discarded_total` to see what the chosen value actually
+> costs, and `radosgw_opslog_rotations_total` for how often it rotates.
+
 ### Option 1: Use a Secret
 
 Add this annotation to your CephObjectStore or RADOSGW deployment:
@@ -108,7 +124,7 @@ metadata:
 type: Opaque
 stringData:
   LOG_FILE_PATH: "/var/log/ceph/ops-log.log"
-  MAX_LOG_FILE_SIZE: "10"
+  MAX_LOG_FILE_SIZE: "1024"
   PROMETHEUS_PORT: "9090"
   IGNORE_ANONYMOUS_REQUESTS: "true"
   TRACK_REQUESTS_BY_METHOD: "true"
@@ -138,7 +154,7 @@ metadata:
   namespace: rook-ceph
 data:
   LOG_FILE_PATH: "/var/log/ceph/ops-log.log"
-  MAX_LOG_FILE_SIZE: "10"
+  MAX_LOG_FILE_SIZE: "1024"
   PROMETHEUS_PORT: "9090"
   IGNORE_ANONYMOUS_REQUESTS: "true"
   TRACK_REQUESTS_BY_METHOD: "true"

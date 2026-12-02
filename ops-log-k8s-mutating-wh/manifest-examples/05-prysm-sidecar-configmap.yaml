@@ -11,7 +11,7 @@ data:
   NATS_METRICS_SUBJECT: "rgw.s3.ops.aggregated.metrics"
   LOG_TO_STDOUT: "false"
   LOG_RETENTION_DAYS: "2"
-  MAX_LOG_FILE_SIZE: "10"
+  MAX_LOG_FILE_SIZE: "1024"
   PROMETHEUS_PORT: "9090"
   POD_NAME: "dummy-pod"
   IGNORE_ANONYMOUS_REQUESTS: "true"
