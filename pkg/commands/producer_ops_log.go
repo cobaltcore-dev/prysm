@@ -25,6 +25,7 @@ var (
 	opsLogPrettyPrint          bool
 	opsLogRetentionDays        int
 	opsMaxLogFileSize          int64
+	opsArchiveRotatedLogs      bool
 	opsPromEnabled             bool
 	opsPromPort                int
 	opsIgnoreAnonymousRequests bool
@@ -151,6 +152,7 @@ Following this configuration change, the RadosGW will log operations to the file
 			LogPrettyPrint:            opsLogPrettyPrint,
 			LogRetentionDays:          opsLogRetentionDays,
 			MaxLogFileSize:            opsMaxLogFileSize,
+			ArchiveRotatedLogs:        opsArchiveRotatedLogs,
 			Prometheus:                opsPromEnabled,
 			PrometheusPort:            opsPromPort,
 			IgnoreAnonymousRequests:   opsIgnoreAnonymousRequests,
@@ -278,6 +280,7 @@ Following this configuration change, the RadosGW will log operations to the file
 
 		event.Int("log_retention_days", config.LogRetentionDays)
 		event.Int64("max_log_file_size", config.MaxLogFileSize)
+		event.Bool("archive_rotated_logs", config.ArchiveRotatedLogs)
 
 		event.Bool("prometheus_enabled", config.Prometheus)
 		if config.Prometheus {
@@ -582,6 +585,7 @@ func mergeOpsLogConfigWithEnv(cfg opslog.OpsLogConfig) opslog.OpsLogConfig {
 	cfg.LogPrettyPrint = getEnvBool("LOG_PRETTY_PRINT", cfg.LogPrettyPrint)
 	cfg.LogRetentionDays = getEnvInt("LOG_RETENTION_DAYS", cfg.LogRetentionDays)
 	cfg.MaxLogFileSize = getEnvInt64("MAX_LOG_FILE_SIZE", cfg.MaxLogFileSize)
+	cfg.ArchiveRotatedLogs = getEnvBool("ARCHIVE_ROTATED_LOGS", cfg.ArchiveRotatedLogs)
 	cfg.PrometheusPort = getEnvInt("PROMETHEUS_PORT", cfg.PrometheusPort)
 	cfg.PodName = getEnv("POD_NAME", cfg.PodName)
 	cfg.IgnoreAnonymousRequests = getEnvBool("IGNORE_ANONYMOUS_REQUESTS", cfg.IgnoreAnonymousRequests)
@@ -691,7 +695,24 @@ func init() {
 	opsLogCmd.Flags().BoolVar(&opsLogToStdout, "log-to-stdout", false, "Log operations to stdout instead of a file")
 	opsLogCmd.Flags().BoolVar(&opsLogPrettyPrint, "log-pretty-print", false, "Enable pretty printing for log output")
 	opsLogCmd.Flags().IntVar(&opsLogRetentionDays, "log-retention-days", 1, "Number of days to retain old log files")
-	opsLogCmd.Flags().Int64Var(&opsMaxLogFileSize, "max-log-file-size", 10, "Maximum log file size in MB before rotation (e.g., 10 for 10 MB)")
+	// Rotation is copytruncate against a file RadosGW is still appending to, so
+	// it can never be entirely lossless — rotating rarely is part of keeping the
+	// loss negligible. The old 10 MB default rotated several times per second on
+	// busy gateways (~20 MB/s of ops log), which cost a large share of all
+	// entries. 1 GB puts it closer to once a minute.
+	opsLogCmd.Flags().Int64Var(&opsMaxLogFileSize, "max-log-file-size", 1024, "Maximum log file size in MB before rotation (e.g., 1024 for 1 GB)")
+	// Off by default. The archive copy runs inside the rotation, so at the
+	// --max-log-file-size default it duplicates a gigabyte while RadosGW keeps
+	// appending: that doubles the write load on the ops-log volume and stalls
+	// the single reader goroutine — and therefore audit and NATS publishing —
+	// for as long as the copy takes. The rotated files are not used by anything
+	// in prysm and --log-retention-days deletes them anyway.
+	//
+	// Accuracy is no longer the main argument: compaction catches up with
+	// concurrent appends, so a longer tail costs only a few entries. Enable this
+	// if the copies are worth the I/O. Note it also means
+	// --truncate-log-on-start keeps no copy of the discarded log.
+	opsLogCmd.Flags().BoolVar(&opsArchiveRotatedLogs, "archive-rotated-logs", false, "Keep a copy of the consumed ops log on rotation (costs accuracy under load)")
 	opsLogCmd.Flags().BoolVar(&opsPromEnabled, "prometheus", false, "Enable Prometheus metrics")
 	opsLogCmd.Flags().IntVar(&opsPromPort, "prometheus-port", 8080, "Prometheus metrics port")
 	opsLogCmd.Flags().BoolVar(&opsIgnoreAnonymousRequests, "ignore-anonymous-requests", true, "Ignore anonymous requests (must remain enabled when --track-bucket-slo is used to prevent tenant='none' from polluting SLI metrics)")

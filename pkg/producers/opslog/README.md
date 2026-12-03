@@ -55,8 +55,20 @@ prysm local-producer ops-log [flags]
 - `--nats-metrics-subject "rgw.s3.ops.aggregated.metrics"` - NATS subject for
   aggregated metrics.
 - `--log-to-stdout` - Enable logging operations to stdout.
-- `--log-retention-days 1` - Number of days to retain old log files.
-- `--max-log-file-size 10` - Maximum log file size in MB before rotation.
+- `--log-retention-days 1` - Number of days to retain old log files. `0`
+  disables retention handling entirely: no rotation by age, and no sweep of
+  old archives.
+- `--max-log-file-size 1024` - Maximum log file size in MB before rotation. Keep
+  this high: rotation is copytruncate against a file RadosGW is still appending
+  to, so each rotation has a small unavoidable loss window. Rotating often (the
+  old 10 MB default did so several times per second on busy gateways) loses a
+  large share of all entries. The volume must have room for a file this size.
+- `--archive-rotated-logs` - Keep a copy of the consumed log on rotation
+  (default **off**). The copy runs inside the rotation, so at a 1 GB limit it
+  duplicates a gigabyte of data, doubling the write load on the volume and
+  stalling the reader - and with it audit and NATS publishing - for as long as
+  it takes. Nothing in prysm reads the rotated files. With this off,
+  `--truncate-log-on-start` also keeps no copy of the log it discards.
 - `--prometheus` - Enable Prometheus metrics.
 - `--prometheus-port 8080` - Port for Prometheus metrics.
 - `--prometheus-interval 60` - Prometheus metrics update interval in seconds.
@@ -162,7 +174,7 @@ prysm local-producer ops-log \
 | `NATS_METRICS_SUBJECT`       | NATS subject for aggregated metrics.            |
 | `LOG_TO_STDOUT`              | Enable logging operations to stdout.            |
 | `LOG_RETENTION_DAYS`         | Number of days to retain old log files.         |
-| `MAX_LOG_FILE_SIZE`          | Maximum log file size before rotation (in MB).  |
+| `MAX_LOG_FILE_SIZE`          | Maximum log file size before rotation (in MB, default 1024). |
 | `PROMETHEUS_PORT`            | Port for Prometheus metrics.                    |
 | `PROMETHEUS_INTERVAL`        | Prometheus metrics update interval in seconds.  |
 | `IGNORE_ANONYMOUS_REQUESTS`  | Ignore anonymous requests in metrics.           |
@@ -392,6 +404,60 @@ prysm local-producer ops-log \
 > **Note**: Histogram metrics do **not** include the `pod` label to reduce
 > cardinality. Each histogram automatically provides `_bucket`, `_count`, and
 > `_sum` metrics for comprehensive latency analysis.
+
+### Intake Health Metrics
+
+Everything prysm reads from the ops log but does not count is recorded here.
+Without these counters a shortfall against RadosGW's own `ceph_rgw_*` counters
+cannot be explained from Prometheus alone.
+
+- **radosgw_opslog_entries_skipped_total**: entries read but not counted, by
+  `reason`:
+  - `anonymous` - filtered by `--ignore-anonymous-requests`, which is **on by
+    default**. Usually the largest single reason prysm's request rate sits below
+    `ceph_rgw_req`.
+  - `unmarshal` - well-formed JSON that is not an ops-log entry (one entry each).
+  - `resync` - a torn record; the decoder skipped ahead to the next newline. RGW
+    writes one newline per *flush batch* rather than per entry, so one resync can
+    cover several entries. Size it with the byte counter below.
+- **radosgw_opslog_bytes_resynced_total**: bytes skipped while recovering from a
+  malformed record.
+- **radosgw_opslog_rotations_total**: rotations performed, by `trigger`
+  (`size`, `age`). Rotation is copytruncate against a file RadosGW is still
+  appending to, so each one has a small unavoidable loss window - at most a
+  partial record, since compaction catches up with concurrent appends. A high
+  rate multiplies that, so keep `--max-log-file-size` large enough that
+  rotation stays rare.
+- **radosgw_opslog_rotations_skipped_total**: rotations that were due but
+  declined, by `reason` - `nothing_consumed` (the whole file is still unread),
+  `tail_too_large` (the reader is far enough behind that compacting it would
+  lose more than waiting), or `offset_past_eof` (the file shrank underneath the
+  reader, so something else rotated it; prysm resets to the front on its next
+  pass rather than archiving a file nothing has read). In the first two cases the
+  log keeps growing until the reader catches up, so a rising value is the signal
+  that prysm is not draining the ops log fast enough. `offset_past_eof` instead
+  points at a second rotator - an OS `logrotate` rule on the same path - which
+  prysm cannot coordinate with and which should be removed.
+- **radosgw_opslog_bytes_archived_total**: bytes copied into rotated files.
+
+#### Reconciling with ceph_rgw_req
+
+prysm will always report somewhat fewer requests than RadosGW's own counters,
+for reasons outside its control:
+
+- anonymous requests are dropped by default (see above);
+- `rgw_log_nonexistent_bucket` defaults to `false`, so RGW writes **no ops-log
+  entry at all** when the bucket does not exist or was never resolved, which
+  silently removes many 4xx that `ceph_rgw_req` counts;
+- bucket names that fail RGW's UTF-8 check are not logged;
+- RGW drops entries when its own ops-log buffer fills (`ERROR: RGW ops log file
+  buffer too full` at log level 0; raise `rgw_ops_log_data_backlog` from its
+  5 MiB default if this appears).
+
+Note that `radosgw_bytes_sent` is **not** comparable to
+`ceph_rgw_op_get_obj_bytes`: the ops-log `bytes_sent` field is the entire HTTP
+response across all operations, whereas the Ceph counter covers GET payload
+only. prysm should report the larger number.
 
 ### Memory Efficiency Architecture
 

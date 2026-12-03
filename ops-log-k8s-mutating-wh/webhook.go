@@ -21,11 +21,17 @@ import (
 var sidecarContainer = corev1.Container{
 	Name:  "prysm-sidecar",
 	Image: os.Getenv("SIDECAR_IMAGE"),
+	// Only settings the sidecar cannot derive itself belong here. Anything
+	// pinned to a value that merely matches a CLI default silently freezes it:
+	// --max-log-file-size used to be pinned at 10 here, so injected sidecars kept
+	// rotating every 10 MB long after the default moved to 1024, and rotating the
+	// ops log that often is itself a source of entry loss. Override per
+	// deployment through the sidecar-env Secret or ConfigMap instead, which take
+	// precedence over these args.
 	Args: []string{
 		"local-producer",
 		"ops-log",
 		"--log-file=/var/log/ceph/ops-log.log",
-		"--max-log-file-size=10",
 		"--prometheus=true",
 		"--prometheus-port=9090",
 		"-v=info",

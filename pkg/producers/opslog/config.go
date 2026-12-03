@@ -59,7 +59,8 @@ type OpsLogConfig struct {
 	LogToStdout               bool
 	LogPrettyPrint            bool
 	LogRetentionDays          int   // Number of days to keep old log files
-	MaxLogFileSize            int64 // Maximum log file size in bytes before rotation
+	MaxLogFileSize            int64 // Maximum log file size in MB before rotation
+	ArchiveRotatedLogs        bool  // Keep a copy of the consumed prefix on rotation
 	Prometheus                bool
 	PrometheusPort            int
 	PodName                   string
