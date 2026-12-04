@@ -95,8 +95,6 @@ func PublishToPrometheus(totalMetrics *Metrics, cfg OpsLogConfig) {
 	publishErrorCounters(diffMetrics, cfg)
 
 	publishIPGauges(currentMetrics, cfg)
-
-	log.Info().Msg("Updated Prometheus metrics for users and buckets")
 }
 
 // StartPrometheusServer starts the HTTP server for Prometheus metrics endpoint
