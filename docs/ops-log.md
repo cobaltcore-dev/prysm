@@ -362,8 +362,8 @@ other unmapped operations are published with the `unknown` action.
 | `SOCKET_PATH` | Unix socket for live ops logs | |
 | `MAX_LOG_FILE_SIZE` | Max log file size (MB) before rotation | `1024` |
 | `ARCHIVE_ROTATED_LOGS` | Keep a copy of the consumed log on rotation (costs I/O) | `false` |
-| `LOG_RETENTION_DAYS` | Days to keep rotated logs | |
-| `TRUNCATE_LOG_ON_START` | Rotate log at startup | `false` |
+| `LOG_RETENTION_DAYS` | Days to keep rotated logs; `0` disables retention entirely | `1` |
+| `TRUNCATE_LOG_ON_START` | Rotate log at startup | `true` |
 | `PROMETHEUS_ENABLED` | Enable metrics endpoint | `false` |
 | `PROMETHEUS_PORT` | HTTP port for metrics | `8080` |
 | `PROMETHEUS_INTERVAL` | Metrics update interval (seconds) | |
@@ -379,7 +379,7 @@ other unmapped operations are published with the `unknown` action.
 | `AUDIT_RABBITMQ_USERNAME` | Username; overrides URL userinfo (e.g. from Vault) | |
 | `AUDIT_RABBITMQ_PASSWORD` | Password; overrides URL userinfo | |
 | `AUDIT_QUEUE_NAME` | Queue name (`dataplane.audit` → durable queue) | `keystone.notifications.info` |
-| `AUDIT_QUEUE_SIZE` | Internal event buffer size | `20` |
+| `AUDIT_QUEUE_SIZE` | Audit events buffered in prysm before the sink; overflow is dropped and counted as `sink_full` | `1024` |
 | `AUDIT_DEBUG` | Log published events | `false` |
 | `AUDIT_REQUIRE_TENANT` | Drop events lacking `project_id`/`domain_id` (counted in `prysm_audit_events_dropped_total`) | `true` |
 | `AUDIT_OBSERVER_NAME` | CADF observer name (storage service) | `radosgw` |
@@ -388,6 +388,57 @@ other unmapped operations are published with the `unknown` action.
 | `AUDIT_SKIP_BUCKETS` | Buckets excluded from audit (comma-list, loop prevention) | `hermes` |
 | `AUDIT_ALLOW_DOMAINS` | Keystone domains (ID or name, comma-list) to audit; if set, only these are published (counted as `domain_filtered`) | |
 | `AUDIT_DENY_DOMAINS` | Keystone domains (ID or name, comma-list) excluded from audit; takes precedence over `AUDIT_ALLOW_DOMAINS` | |
+| `AUDIT_SINK_BREAKER_ENABLED` | Stop feeding a RabbitMQ sink that is refusing everything (see below) | `true` |
+| `AUDIT_SINK_BREAKER_WINDOW_SECONDS` | Seconds between sink-health samples | `2` |
+| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Seconds the breaker stays open before re-probing | `15` |
+
+### Sink resilience
+
+A RabbitMQ or NATS outage must not touch anything but its own sink. Ops-log
+ingestion, Prometheus metrics, log rotation and the other sink keep running,
+because rotation is the only thing keeping `/var/log/ceph` bounded and losing it
+to an unrelated broker outage fills the volume.
+
+Two defaults in the libraries prysm uses are wrong for a sidecar and are
+overridden here. `nats.go` gives up after 60 reconnects, so a NATS outage past
+roughly two minutes used to kill publishing until the pod restarted; and it
+pings every 2 minutes with 2 outstanding, so a half-open socket went unnoticed
+for about four minutes while publishes vanished into it.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `NATS_MAX_RECONNECTS` | Reconnect attempts; `0` or negative = unlimited | `-1` |
+| `NATS_RECONNECT_WAIT_SECONDS` | Wait between reconnect attempts | `2` |
+| `NATS_CONNECT_TIMEOUT_SECONDS` | Timeout for one connect attempt | `5` |
+| `NATS_PING_INTERVAL_SECONDS` | Keepalive ping interval | `20` |
+| `NATS_MAX_PINGS_OUTSTANDING` | Unanswered pings tolerated before the link is stale | `2` |
+| `NATS_FLUSHER_TIMEOUT_SECONDS` | How long a write flush may block | `10` |
+| `NATS_RECONNECT_BUF_SIZE_BYTES` | Bytes buffered while disconnected; overflow fails fast and is counted | `8388608` |
+
+An unreachable NATS at startup no longer stops the producer: it comes up,
+publishes nothing, and heals in the background. Only an unparseable `NATS_URL`
+disables publishing for the run, since retrying cannot fix a typo.
+
+For the audit sink, prysm keeps its own bounded buffer in front of
+`go-bits/audittools`, whose `Record` is a blocking send onto a 20-slot channel
+with no option to resize it. Calling that from the ops-log read loop meant a
+wedged broker stopped ingestion, metrics, NATS and rotation along with it.
+Overflow is now dropped and counted instead.
+
+The breaker covers a second failure that cannot be fixed from outside the
+library: `audittools` retries every failed publish from an unbounded in-memory
+slice. When RabbitMQ refuses connections each publish fails immediately, so that
+slice grows at the full S3 request rate until the pod is OOM-killed. prysm
+watches `audittools_failed_submissions` against
+`audittools_successful_submissions`; failures climbing while successes stay flat
+means every event is being refused, and prysm stops handing any over until
+successes move again. Those drops are counted as `sink_unavailable`.
+
+Both drop reasons mean a real hole in the audit trail. Alert on them:
+
+```promql
+sum(rate(prysm_audit_events_dropped_total{reason=~"sink_full|sink_unavailable"}[5m])) > 0
+```
 
 ### Metrics tracking
 
@@ -447,4 +498,8 @@ Full table: [metrics reference](../pkg/producers/opslog/README.md#metrics-collec
 | `radosgw_errors_by_category` | Counter | Errors by category |
 | `radosgw_requests_duration` | Histogram | Request latency distribution |
 | `audittools_successful_submissions` | Counter | Successful audit publishes |
-| `audittools_failed_submissions` | Counter | Failed audit publishes |
+| `audittools_failed_submissions` | Counter | Failed audit publishes (retried) |
+| `prysm_audit_events_dropped_total` | Counter | Audit events not published, by `reason`; `sink_full` and `sink_unavailable` are losses |
+| `prysm_nats_connected` | Gauge | `1` while the NATS connection is up |
+| `prysm_nats_connection_events_total` | Counter | Connection transitions, by `event` |
+| `prysm_nats_publish_failures_total` | Counter | Messages not published, by `kind` and `reason` |

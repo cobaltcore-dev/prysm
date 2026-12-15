@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
@@ -96,6 +97,13 @@ func getEnvInt(key string, defaultValue int) int {
 		return value
 	}
 	return defaultValue
+}
+
+// getEnvSeconds overrides a duration from an env var given in whole seconds.
+// Whole seconds keep the knobs readable in a ConfigMap; every caller's default
+// is a whole number of seconds, so nothing is lost in the round trip.
+func getEnvSeconds(key string, defaultValue time.Duration) time.Duration {
+	return time.Duration(getEnvInt(key, int(defaultValue/time.Second))) * time.Second
 }
 
 func getEnvInt64(key string, defaultValue int64) int64 {

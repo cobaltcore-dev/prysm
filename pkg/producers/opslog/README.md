@@ -186,7 +186,7 @@ prysm local-producer ops-log \
 | `AUDIT_RABBITMQ_USERNAME`    | RabbitMQ username; overrides URL userinfo.      |
 | `AUDIT_RABBITMQ_PASSWORD`    | RabbitMQ password; overrides URL userinfo.      |
 | `AUDIT_QUEUE_NAME`           | RabbitMQ queue name (`dataplane.audit` = durable). |
-| `AUDIT_QUEUE_SIZE`           | Internal audit event queue size.                |
+| `AUDIT_QUEUE_SIZE`           | Audit events buffered before the sink; overflow is dropped and counted (default 1024). |
 | `AUDIT_DEBUG`                | Enable debug logging for audit events.          |
 | `AUDIT_REQUIRE_TENANT`       | Drop events without a project_id/domain_id (default true). |
 | `AUDIT_OBSERVER_NAME`        | CADF observer (storage service) name (default radosgw). |
@@ -195,6 +195,16 @@ prysm local-producer ops-log \
 | `AUDIT_SKIP_BUCKETS`         | Buckets excluded from audit, comma-list (default `hermes`). |
 | `AUDIT_ALLOW_DOMAINS`        | Keystone domains (ID or name, comma-list) to audit; only these are published when set. |
 | `AUDIT_DENY_DOMAINS`         | Keystone domains (ID or name, comma-list) excluded; precedes `AUDIT_ALLOW_DOMAINS`. |
+| `AUDIT_SINK_BREAKER_ENABLED` | Stop feeding a RabbitMQ sink that is refusing everything (default true). |
+| `AUDIT_SINK_BREAKER_WINDOW_SECONDS` | Seconds between sink-health samples (default 2). |
+| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Seconds the breaker stays open before re-probing (default 15). |
+| `NATS_MAX_RECONNECTS`        | Reconnect attempts; 0 or negative = unlimited (default -1). |
+| `NATS_RECONNECT_WAIT_SECONDS` | Wait between reconnect attempts (default 2).    |
+| `NATS_CONNECT_TIMEOUT_SECONDS` | Timeout for one connect attempt (default 5).   |
+| `NATS_PING_INTERVAL_SECONDS` | Keepalive ping interval (default 20).           |
+| `NATS_MAX_PINGS_OUTSTANDING` | Unanswered pings before the link is stale (default 2). |
+| `NATS_FLUSHER_TIMEOUT_SECONDS` | How long a write flush may block (default 10). |
+| `NATS_RECONNECT_BUF_SIZE_BYTES` | Bytes buffered while disconnected (default 8388608). |
 
 #### Request Tracking Environment Variables:
 
@@ -439,6 +449,44 @@ cannot be explained from Prometheus alone.
   points at a second rotator - an OS `logrotate` rule on the same path - which
   prysm cannot coordinate with and which should be removed.
 - **radosgw_opslog_bytes_archived_total**: bytes copied into rotated files.
+
+### Sink Health Metrics
+
+Each sink fails on its own. A RabbitMQ or NATS outage affects only its own
+publishing; ingestion, metrics, rotation and the other sink keep running. These
+counters are how that isolation is verified, and how a hole in the audit trail
+is attributed afterwards.
+
+- **prysm_audit_events_dropped_total**: audit events not published, by `reason`.
+  Four reasons are deliberate filtering and are expected to be non-zero
+  (`skip_bucket`, `domain_filtered`, `no_tenant`, `read`). Three are losses:
+  - `sink_full` - prysm's bounded buffer in front of `go-bits/audittools`
+    overflowed because the sink was not draining. The buffer exists because
+    `audittools.Record` is a *blocking* send onto a 20-slot channel with no
+    option to resize it, and prysm calls it from the single goroutine that also
+    reads the ops log, updates metrics, publishes to NATS and triggers rotation.
+    Raise `--audit-queue-size` to ride out longer stalls.
+  - `sink_unavailable` - the sink-health breaker is open. `audittools` retries
+    every failed publish from an unbounded slice, so a RabbitMQ that refuses
+    connections grows it at the full request rate until the pod is OOM-killed.
+    prysm stops handing events over once `audittools_failed_submissions` climbs
+    while `audittools_successful_submissions` stays flat, and resumes when
+    successes move again.
+  - `shutdown` - buffered but not delivered before the producer stopped.
+- **prysm_nats_connected**: `1` while the connection is up. It starts at 0 and is
+  only raised by the connect handlers, so a producer that never reached NATS
+  reports 0 rather than no series at all - which is what made a NATS outage at
+  startup indistinguishable from an idle cluster.
+- **prysm_nats_connection_events_total**: transitions by `event` -
+  `connected`, `disconnected`, `reconnected`, `closed`, `disabled`. With
+  unlimited reconnects `closed` should never appear; if it does, the producer is
+  publishing into a void until it restarts. `disabled` means the URL itself is
+  unusable.
+- **prysm_nats_publish_failures_total**: messages not handed to NATS, by `kind`
+  (`ops_entry` or `metrics`) and `reason` (`not_connected`,
+  `reconnect_buffer_full`, `timeout`, `encode`, `other`). These are losses, not
+  retries: prysm does not re-queue ops entries NATS refused, because the ops log
+  is already being consumed and compacted behind the reader.
 
 #### Reconciling with ceph_rgw_req
 

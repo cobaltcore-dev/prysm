@@ -101,13 +101,22 @@ func extractUserAndTenant(user string) (string, string) {
 func StartFileOpsLogger(cfg OpsLogConfig) {
 	var nc *nats.Conn
 
-	// Configure and connect to NATS if enabled
+	// Configure and connect to NATS if enabled. connectToNATS returns a
+	// connection that heals itself in the background, so an unreachable broker
+	// no longer stops the producer from starting; nil means the URL itself is
+	// unusable. Even then the producer must come up: ingestion, rotation and the
+	// Prometheus endpoint do not depend on NATS, and they are what keeps
+	// /var/log/ceph from filling. Returning here — as this used to — left a pod
+	// that published nothing, rotated nothing and exposed no metrics to say so.
 	if cfg.UseNats {
 		nc = connectToNATS(cfg)
 		if nc == nil {
-			return
+			natsConnectionEvents.WithLabelValues("disabled").Inc()
+			log.Error().Msg("Continuing without NATS publishing; ingestion, metrics and rotation are unaffected")
+			cfg.UseNats = false
+		} else {
+			defer nc.Close()
 		}
-		defer nc.Close()
 	}
 
 	if cfg.Prometheus {
@@ -165,16 +174,6 @@ func StartFileOpsLogger(cfg OpsLogConfig) {
 	select {}
 }
 
-func connectToNATS(cfg OpsLogConfig) *nats.Conn {
-	nc, err := nats.Connect(cfg.NatsURL)
-	if err != nil {
-		log.Error().Err(err).Str("nats_url", cfg.NatsURL).Msg("Error connecting to NATS server")
-		return nil
-	}
-	log.Info().Str("nats_url", cfg.NatsURL).Msg("Connected to NATS server")
-	return nc
-}
-
 func createLogWatcher(cfg OpsLogConfig) *fsnotify.Watcher {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -230,15 +229,17 @@ func startLogWatchLoop(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watche
 func publishMetricsToNATS(cfg OpsLogConfig, nc *nats.Conn, metrics *Metrics) {
 	jsonData, err := metrics.ToJSON(&cfg.MetricsConfig)
 	if err != nil || len(jsonData) == 0 {
+		natsPublishFailures.WithLabelValues("metrics", "encode").Inc()
 		log.Error().Err(err).Msg("Skipping NATS publish: JSON encoding failed or empty!")
 		return
 	}
-	err = PublishToNATS(nc, jsonData, fmt.Sprintf("%s.metrics", cfg.NatsMetricsSubject))
-	if err != nil {
-		log.Error().Err(err).Msg("Error sending metrics to NATS")
-	} else {
-		log.Info().Msg("Metrics sent to NATS successfully")
+	if err := PublishToNATS(nc, jsonData, fmt.Sprintf("%s.metrics", cfg.NatsMetricsSubject)); err != nil {
+		recordNatsPublishFailure("metrics", err)
+		return
 	}
+	// Debug, not info: this fires once per Prometheus interval for the whole
+	// lifetime of the pod and says nothing an operator needs.
+	log.Debug().Msg("Metrics sent to NATS successfully")
 }
 
 func processLogEntries(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watcher, metrics *Metrics, auditor audittools.Auditor, lastOffset int64) (int64, error) {
@@ -347,10 +348,12 @@ func processLogEntries(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watche
 			printOpsLogLine(raw, cfg.LogPrettyPrint)
 		}
 
-		// Publish raw log entry to NATS
+		// Publish raw log entry to NATS. This runs once per S3 request, so the
+		// failure path must be counted rather than logged per entry: an outage
+		// used to emit one error line per request.
 		if cfg.UseNats {
 			if err := PublishToNATS(nc, logEntry, cfg.NatsSubject); err != nil {
-				log.Error().Err(err).Msg("Error publishing log entry to NATS")
+				recordNatsPublishFailure("ops_entry", err)
 			}
 		}
 	})
@@ -368,15 +371,18 @@ func StartSocketOpsLogger(cfg OpsLogConfig) {
 	var nc *nats.Conn
 	var err error
 
-	// Configure and connect to NATS if enabled
+	// Configure and connect to NATS if enabled. Same contract as the file
+	// producer: unlimited reconnects, start even when the broker is down, and
+	// never abort the producer over NATS alone.
 	if cfg.UseNats {
-		nc, err = nats.Connect(cfg.NatsURL)
-		if err != nil {
-			log.Error().Err(err).Str("nats_url", cfg.NatsURL).Msg("Error connecting to NATS server")
-			return
+		nc = connectToNATS(cfg)
+		if nc == nil {
+			natsConnectionEvents.WithLabelValues("disabled").Inc()
+			log.Error().Msg("Continuing without NATS publishing")
+			cfg.UseNats = false
+		} else {
+			defer nc.Close()
 		}
-		defer nc.Close()
-		log.Info().Str("nats_url", cfg.NatsURL).Msg("Connected to NATS server")
 	}
 
 	metrics := NewMetrics(latencyObs)
@@ -421,11 +427,10 @@ func StartSocketOpsLogger(cfg OpsLogConfig) {
 	for range ticker.C {
 		// Every minute, send the aggregated metrics to NATS and reset
 		if cfg.UseNats {
-			err := PublishToNATS(nc, metrics, cfg.NatsMetricsSubject)
-			if err != nil {
-				log.Error().Err(err).Msg("Error sending metrics to NATS")
+			if err := PublishToNATS(nc, metrics, cfg.NatsMetricsSubject); err != nil {
+				recordNatsPublishFailure("metrics", err)
 			} else {
-				log.Info().Msg("Metrics sent to NATS successfully")
+				log.Debug().Msg("Metrics sent to NATS successfully")
 			}
 		}
 
@@ -451,13 +456,12 @@ func handleConnection(cfg OpsLogConfig, conn net.Conn, nc *nats.Conn, metrics *M
 			continue
 		}
 
-		// Send logEntry to NATS if configured
+		// Send logEntry to NATS if configured. Per request, so neither outcome
+		// may be logged unconditionally — the success line alone was one info
+		// entry per S3 operation.
 		if cfg.UseNats {
-			err := PublishToNATS(nc, logEntry, cfg.NatsSubject)
-			if err != nil {
-				log.Error().Err(err).Msg("Error sending op event to NATS")
-			} else {
-				log.Info().Msg("Op event sent to NATS successfully")
+			if err := PublishToNATS(nc, logEntry, cfg.NatsSubject); err != nil {
+				recordNatsPublishFailure("ops_entry", err)
 			}
 		}
 
@@ -485,11 +489,8 @@ func handleConnection(cfg OpsLogConfig, conn net.Conn, nc *nats.Conn, metrics *M
 				continue
 			}
 
-			err = nc.Publish(cfg.NatsSubject, logEntryBytes)
-			if err != nil {
-				log.Error().Err(err).Msg("Error publishing log entry to NATS")
-			} else {
-				log.Info().Msg("Log entry published to NATS successfully")
+			if err := nc.Publish(cfg.NatsSubject, logEntryBytes); err != nil {
+				recordNatsPublishFailure("ops_entry", err)
 			}
 		} else {
 			logEntryBytes, err := json.MarshalIndent(logEntry, "", "  ")
