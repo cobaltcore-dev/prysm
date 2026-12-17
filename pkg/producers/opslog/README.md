@@ -473,6 +473,19 @@ is attributed afterwards.
     while `audittools_successful_submissions` stays flat, and resumes when
     successes move again.
   - `shutdown` - buffered but not delivered before the producer stopped.
+
+Two limits of these counters are worth knowing before relying on them.
+
+Recovery after an outage is bounded by `audittools`' one-minute backlog retry,
+not by `--audit-sink-breaker-cooldown-seconds`: the breaker can only observe
+recovery once a submission counter moves, so a healthy broker is usually picked
+up 30-60s later and events dropped in that window were dropped needlessly.
+
+`audittools_successful_submissions` counts events handed to the AMQP client, not
+events the broker stored. Publishing uses neither publisher confirms nor
+persistent delivery, and the queue is declared non-durable, so a broker restart
+can discard events already counted as successful. Closing that gap requires
+changes in `go-bits/audittools`.
 - **prysm_nats_connected**: `1` while the connection is up. It starts at 0 and is
   only raised by the connect handlers, so a producer that never reached NATS
   reports 0 rather than no series at all - which is what made a NATS outage at

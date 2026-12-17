@@ -99,6 +99,8 @@ func extractUserAndTenant(user string) (string, string) {
 }
 
 func StartFileOpsLogger(cfg OpsLogConfig) {
+	ctx := context.Background()
+
 	var nc *nats.Conn
 
 	// Configure and connect to NATS if enabled. connectToNATS returns a
@@ -124,7 +126,7 @@ func StartFileOpsLogger(cfg OpsLogConfig) {
 	}
 
 	// Initialize audit trail
-	auditor := InitAuditor(context.Background(), cfg.AuditSink, nil)
+	auditor := InitAuditor(ctx, cfg.AuditSink, nil)
 
 	// Initialize metrics
 	metrics := NewMetrics(LatencyObs)
@@ -132,7 +134,7 @@ func StartFileOpsLogger(cfg OpsLogConfig) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	watcher := createLogWatcher(cfg)
+	watcher := createLogWatcher(ctx, cfg)
 	if watcher == nil {
 		return
 	}
@@ -174,10 +176,63 @@ func StartFileOpsLogger(cfg OpsLogConfig) {
 	select {}
 }
 
-func createLogWatcher(cfg OpsLogConfig) *fsnotify.Watcher {
+// logFileWaitInterval is how often createLogWatcher re-checks for an ops-log
+// file that does not exist yet. It is a variable so tests can poll faster.
+var logFileWaitInterval = 2 * time.Second
+
+// logFileWaitLogger keeps the "waiting for the ops-log file" notice to one line
+// every 30s. The wait is normal at startup and can legitimately last as long as
+// the RGW takes to serve its first request, so it must not flood the log.
+var logFileWaitLogger = &rateLimitedLogger{interval: 30 * time.Second}
+
+// waitForLogFile blocks until path exists, ctx is cancelled, or path is empty.
+//
+// RGW creates the ops-log file lazily, on the first logged operation, so a
+// producer that starts alongside its RGW finds nothing there yet.
+func waitForLogFile(ctx context.Context, path string, poll time.Duration) error {
+	if path == "" {
+		// An empty path can never appear; that is misconfiguration, not a wait.
+		return fmt.Errorf("no ops-log file path configured")
+	}
+
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("cannot stat ops-log file %s: %w", path, err)
+		}
+
+		logFileWaitLogger.warnf(nil, "Waiting for the ops-log file to be created", map[string]string{
+			"file": path,
+			"hint": "RGW creates it on its first logged operation; check rgw_enable_ops_log",
+		})
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("gave up waiting for ops-log file %s: %w", path, ctx.Err())
+		case <-time.After(poll):
+		}
+	}
+}
+
+// createLogWatcher attaches an fsnotify watch to the ops-log file, waiting for
+// the file to appear first.
+//
+// Giving up here — as this used to — ended the process: the container exited 0
+// and was restarted until RGW happened to log something, which is a crash loop
+// for the whole sidecar whenever the producer wins the startup race against its
+// RGW. Waiting costs nothing, because there is nothing to ingest before the file
+// exists, while the Prometheus endpoint and the audit sink are already up.
+func createLogWatcher(ctx context.Context, cfg OpsLogConfig) *fsnotify.Watcher {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		log.Error().Err(err).Msg("Error creating file watcher")
+		return nil
+	}
+
+	if err = waitForLogFile(ctx, cfg.LogFilePath, logFileWaitInterval); err != nil {
+		log.Error().Err(err).Str("file", cfg.LogFilePath).Msg("Error adding file to watcher")
+		watcher.Close()
 		return nil
 	}
 
