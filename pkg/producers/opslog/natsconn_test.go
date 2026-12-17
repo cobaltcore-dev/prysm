@@ -5,10 +5,13 @@
 package opslog
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,4 +114,39 @@ func TestConnectToNATS_ReturnsNilOnlyForUnrecoverableConfig(t *testing.T) {
 	// A malformed URL cannot be retried into working, so it must surface as nil
 	// rather than a connection that silently never publishes.
 	require.Nil(t, connectToNATS(OpsLogConfig{NatsURL: "://not a url"}))
+}
+
+// The reason label is what operators filter prysm_nats_publish_failures_total
+// by, so the error-to-label mapping is behaviour, not decoration. It was
+// previously untested, which is how "encode" ended up documented as a reason
+// this function cannot produce — encoding happens before the publish, so it is
+// counted at the call site instead.
+func TestClassifyNatsError_MapsErrorsToBoundedLabels(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"no error", nil, ""},
+		{"invalid connection", nats.ErrInvalidConnection, "not_connected"},
+		{"connection closed", nats.ErrConnectionClosed, "not_connected"},
+		{"no servers", nats.ErrNoServers, "not_connected"},
+		{"draining", nats.ErrConnectionDraining, "not_connected"},
+		{"reconnect buffer exceeded", nats.ErrReconnectBufExceeded, "reconnect_buffer_full"},
+		{"timeout", nats.ErrTimeout, "timeout"},
+		{"wrapped timeout", fmt.Errorf("publish failed: %w", nats.ErrTimeout), "timeout"},
+		{"unknown", errors.New("something else"), "other"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, classifyNatsError(tc.err))
+		})
+	}
+}
+
+func TestRecordNatsPublishFailure_CountsUnderKindAndReason(t *testing.T) {
+	before := counterValue(t, natsPublishFailures.WithLabelValues("ops_entry", "not_connected"))
+	recordNatsPublishFailure("ops_entry", nats.ErrConnectionClosed)
+	assert.Equal(t, before+1, counterValue(t, natsPublishFailures.WithLabelValues("ops_entry", "not_connected")))
 }

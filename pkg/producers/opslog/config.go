@@ -38,6 +38,14 @@ type AuditSinkConfig struct {
 	BreakerWindow time.Duration `mapstructure:"breaker_window"`
 	// BreakerCooldown is how long the breaker stays open before re-probing.
 	BreakerCooldown time.Duration `mapstructure:"breaker_cooldown"`
+	// BreakerMinFailures is how many new failed submissions a window needs
+	// before it counts as failing. Below this the sink is treated as healthy,
+	// which keeps a single transient publish error from costing a minute of
+	// audit trail on a low-traffic cluster.
+	BreakerMinFailures int `mapstructure:"breaker_min_failures"`
+	// BreakerFailingWindows is how many consecutive failing windows open the
+	// breaker.
+	BreakerFailingWindows int `mapstructure:"breaker_failing_windows"`
 	// RequireTenant drops audit events that carry neither a project_id nor a
 	// domain_id before publishing (the audit consumer rejects such events).
 	RequireTenant bool `mapstructure:"require_tenant"`

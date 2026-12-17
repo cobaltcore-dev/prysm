@@ -197,11 +197,15 @@ func waitForLogFile(ctx context.Context, path string, poll time.Duration) error 
 
 	for {
 		if _, err := os.Stat(path); err == nil {
+			opsLogWaitingForFile.Set(0)
 			return nil
 		} else if !os.IsNotExist(err) {
 			return fmt.Errorf("cannot stat ops-log file %s: %w", path, err)
 		}
 
+		// Alertable, unlike the log line: a pod stuck here is otherwise
+		// indistinguishable from an idle one.
+		opsLogWaitingForFile.Set(1)
 		logFileWaitLogger.warnf(nil, "Waiting for the ops-log file to be created", map[string]string{
 			"file": path,
 			"hint": "RGW creates it on its first logged operation; check rgw_enable_ops_log",
@@ -283,9 +287,16 @@ func startLogWatchLoop(cfg OpsLogConfig, nc *nats.Conn, watcher *fsnotify.Watche
 
 func publishMetricsToNATS(cfg OpsLogConfig, nc *nats.Conn, metrics *Metrics) {
 	jsonData, err := metrics.ToJSON(&cfg.MetricsConfig)
-	if err != nil || len(jsonData) == 0 {
+	if err != nil {
 		natsPublishFailures.WithLabelValues("metrics", "encode").Inc()
-		log.Error().Err(err).Msg("Skipping NATS publish: JSON encoding failed or empty!")
+		log.Error().Err(err).Msg("Skipping NATS publish: JSON encoding failed")
+		return
+	}
+	if len(jsonData) == 0 {
+		// Valid output, just nothing in it — counting this as an encode failure
+		// mislabels a quiet interval as a broken encoder.
+		natsPublishFailures.WithLabelValues("metrics", "empty").Inc()
+		log.Debug().Msg("Skipping NATS publish: no metrics to send")
 		return
 	}
 	if err := PublishToNATS(nc, jsonData, fmt.Sprintf("%s.metrics", cfg.NatsMetricsSubject)); err != nil {

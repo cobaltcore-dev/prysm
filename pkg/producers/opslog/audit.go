@@ -87,9 +87,11 @@ func InitAuditor(ctx context.Context, cfg AuditSinkConfig, registry prometheus.R
 	var health *auditSinkHealth
 	if cfg.BreakerEnabled {
 		health = &auditSinkHealth{
-			counts:   func() (float64, float64) { return auditSubmissionCounts(probe) },
-			window:   firstPositiveDuration(cfg.BreakerWindow, defaultBreakerWindow),
-			cooldown: firstPositiveDuration(cfg.BreakerCooldown, defaultBreakerCooldown),
+			counts:         func() (float64, float64) { return auditSubmissionCounts(probe) },
+			window:         firstPositiveDuration(cfg.BreakerWindow, defaultBreakerWindow),
+			cooldown:       firstPositiveDuration(cfg.BreakerCooldown, defaultBreakerCooldown),
+			minFailures:    float64(cfg.BreakerMinFailures), // <= 0 falls back internally
+			failingWindows: cfg.BreakerFailingWindows,
 		}
 	}
 

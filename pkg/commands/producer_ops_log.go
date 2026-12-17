@@ -61,6 +61,8 @@ var (
 	opsAuditBreakerEnabled    bool
 	opsAuditBreakerWindowSecs int
 	opsAuditBreakerCooldownS  int
+	opsAuditBreakerMinFails   int
+	opsAuditBreakerFailWins   int
 
 	// Shortcut config
 	opsTrackEverything bool
@@ -257,23 +259,25 @@ Following this configuration change, the RadosGW will log operations to the file
 				TrackLatencyPerBucketAndMethod: opsTrackLatencyPerBucketAndMethod,
 			},
 			AuditSink: opslog.AuditSinkConfig{
-				Enabled:           opsAuditEnabled,
-				RabbitMQURL:       opsAuditRabbitMQURL,
-				RabbitMQUsername:  opsAuditRabbitMQUsername,
-				RabbitMQPassword:  opsAuditRabbitMQPassword,
-				QueueName:         opsAuditQueueName,
-				InternalQueueSize: opsAuditInternalQueueSize,
-				Debug:             opsAuditDebug,
-				RequireTenant:     opsAuditRequireTenant,
-				Region:            opsAuditRegion,
-				ObserverName:      opsAuditObserverName,
-				IncludeReads:      opsAuditIncludeReads,
-				SkipBuckets:       opsAuditSkipBuckets,
-				AllowDomains:      opsAuditAllowDomains,
-				DenyDomains:       opsAuditDenyDomains,
-				BreakerEnabled:    opsAuditBreakerEnabled,
-				BreakerWindow:     time.Duration(opsAuditBreakerWindowSecs) * time.Second,
-				BreakerCooldown:   time.Duration(opsAuditBreakerCooldownS) * time.Second,
+				Enabled:               opsAuditEnabled,
+				RabbitMQURL:           opsAuditRabbitMQURL,
+				RabbitMQUsername:      opsAuditRabbitMQUsername,
+				RabbitMQPassword:      opsAuditRabbitMQPassword,
+				QueueName:             opsAuditQueueName,
+				InternalQueueSize:     opsAuditInternalQueueSize,
+				Debug:                 opsAuditDebug,
+				RequireTenant:         opsAuditRequireTenant,
+				Region:                opsAuditRegion,
+				ObserverName:          opsAuditObserverName,
+				IncludeReads:          opsAuditIncludeReads,
+				SkipBuckets:           opsAuditSkipBuckets,
+				AllowDomains:          opsAuditAllowDomains,
+				DenyDomains:           opsAuditDenyDomains,
+				BreakerEnabled:        opsAuditBreakerEnabled,
+				BreakerWindow:         time.Duration(opsAuditBreakerWindowSecs) * time.Second,
+				BreakerCooldown:       time.Duration(opsAuditBreakerCooldownS) * time.Second,
+				BreakerMinFailures:    opsAuditBreakerMinFails,
+				BreakerFailingWindows: opsAuditBreakerFailWins,
 			},
 		}
 
@@ -718,6 +722,8 @@ func mergeOpsLogConfigWithEnv(cfg opslog.OpsLogConfig) opslog.OpsLogConfig {
 	cfg.AuditSink.BreakerEnabled = getEnvBool("AUDIT_SINK_BREAKER_ENABLED", cfg.AuditSink.BreakerEnabled)
 	cfg.AuditSink.BreakerWindow = getEnvSeconds("AUDIT_SINK_BREAKER_WINDOW_SECONDS", cfg.AuditSink.BreakerWindow)
 	cfg.AuditSink.BreakerCooldown = getEnvSeconds("AUDIT_SINK_BREAKER_COOLDOWN_SECONDS", cfg.AuditSink.BreakerCooldown)
+	cfg.AuditSink.BreakerMinFailures = getEnvInt("AUDIT_SINK_BREAKER_MIN_FAILURES", cfg.AuditSink.BreakerMinFailures)
+	cfg.AuditSink.BreakerFailingWindows = getEnvInt("AUDIT_SINK_BREAKER_FAILING_WINDOWS", cfg.AuditSink.BreakerFailingWindows)
 
 	return cfg
 }
@@ -734,6 +740,7 @@ func init() {
 	// afford to give up; a sidecar next to RadosGW cannot. Defaults are taken
 	// from DefaultNatsResilienceConfig so flag help and behaviour agree.
 	natsDefaults := opslog.DefaultNatsResilienceConfig()
+	auditDefaults := opslog.DefaultAuditSinkConfig()
 	opsLogCmd.Flags().IntVar(&opsNatsMaxReconnects, "nats-max-reconnects", natsDefaults.MaxReconnects, "Maximum NATS reconnect attempts; negative or 0 means unlimited (the library default of 60 kills publishing after a ~2 minute outage)")
 	opsLogCmd.Flags().IntVar(&opsNatsReconnectWaitSecs, "nats-reconnect-wait-seconds", int(natsDefaults.ReconnectWait.Seconds()), "Seconds to wait between NATS reconnect attempts")
 	opsLogCmd.Flags().IntVar(&opsNatsConnectTimeoutSecs, "nats-connect-timeout-seconds", int(natsDefaults.ConnectTimeout.Seconds()), "Timeout in seconds for a single NATS connect attempt")
@@ -773,7 +780,7 @@ func init() {
 	opsLogCmd.Flags().StringVar(&opsAuditRabbitMQUsername, "audit-rabbitmq-username", "", "RabbitMQ username; overrides any userinfo in --audit-rabbitmq-url (e.g. sourced from a Vault entry)")
 	opsLogCmd.Flags().StringVar(&opsAuditRabbitMQPassword, "audit-rabbitmq-password", "", "RabbitMQ password; overrides any userinfo in --audit-rabbitmq-url (e.g. sourced from a Vault entry)")
 	opsLogCmd.Flags().StringVar(&opsAuditQueueName, "audit-queue-name", "keystone.notifications.info", "RabbitMQ queue name for audit events")
-	opsLogCmd.Flags().IntVar(&opsAuditInternalQueueSize, "audit-queue-size", 1024, "Audit events buffered in prysm before the RabbitMQ sink; events arriving when it is full are dropped and counted as prysm_audit_events_dropped_total{reason=\"sink_full\"}. Larger than audittools' internal 20 because filling this buffer drops rather than stalling ingestion")
+	opsLogCmd.Flags().IntVar(&opsAuditInternalQueueSize, "audit-queue-size", auditDefaults.QueueSize, "Audit events buffered in prysm before the RabbitMQ sink; events arriving when it is full are dropped and counted as prysm_audit_events_dropped_total{reason=\"sink_full\"}. Larger than audittools' internal 20 because filling this buffer drops rather than stalling ingestion")
 	opsLogCmd.Flags().BoolVar(&opsAuditDebug, "audit-debug", false, "Log published audit events for debugging")
 	opsLogCmd.Flags().BoolVar(&opsAuditRequireTenant, "audit-require-tenant", true, "Drop audit events that have neither a project_id nor a domain_id (the audit consumer rejects them)")
 	opsLogCmd.Flags().StringVar(&opsAuditRegion, "audit-region", "", "Static region stamped onto each audit event (the ops log has none); empty = not stamped")
@@ -783,8 +790,10 @@ func init() {
 	opsLogCmd.Flags().StringVar(&opsAuditAllowDomains, "audit-allow-domains", "", "Comma-separated Keystone domains (ID or name) to audit; if set, only these domains are published. Empty = all domains")
 	opsLogCmd.Flags().StringVar(&opsAuditDenyDomains, "audit-deny-domains", "", "Comma-separated Keystone domains (ID or name) excluded from audit; takes precedence over --audit-allow-domains")
 	opsLogCmd.Flags().BoolVar(&opsAuditBreakerEnabled, "audit-sink-breaker", true, "Stop handing events to a RabbitMQ sink that is refusing all of them. go-bits retries every failed publish from an unbounded in-memory slice, so an outage otherwise grows it at the full request rate until the pod is OOM-killed")
-	opsLogCmd.Flags().IntVar(&opsAuditBreakerWindowSecs, "audit-sink-breaker-window-seconds", 2, "Seconds between sink-health samples; bounds how much traffic reaches the retry backlog before the breaker opens")
-	opsLogCmd.Flags().IntVar(&opsAuditBreakerCooldownS, "audit-sink-breaker-cooldown-seconds", 15, "Seconds the audit sink breaker stays open before re-probing")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerWindowSecs, "audit-sink-breaker-window-seconds", int(auditDefaults.BreakerWindow.Seconds()), "Seconds between sink-health samples; bounds how much traffic reaches the retry backlog before the breaker opens")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerCooldownS, "audit-sink-breaker-cooldown-seconds", int(auditDefaults.Cooldown.Seconds()), "Seconds the audit sink breaker stays open before re-probing. This is a minimum, not a recovery time: the breaker can only see recovery once audittools retries its backlog, which it does once a minute")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerMinFails, "audit-sink-breaker-min-failures", auditDefaults.MinFailures, "New failed submissions a sampling window needs before it counts as failing. Keeps a single transient publish error on a quiet cluster from opening the breaker and costing a minute of audit trail")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerFailWins, "audit-sink-breaker-failing-windows", auditDefaults.FailingWindows, "Consecutive failing windows required before the audit sink breaker opens")
 
 	// Shortcut flag
 	opsLogCmd.Flags().BoolVar(&opsTrackEverything, "track-everything", false, "Enable detailed tracking for all metric types (efficient mode)")

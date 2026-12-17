@@ -390,7 +390,9 @@ other unmapped operations are published with the `unknown` action.
 | `AUDIT_DENY_DOMAINS` | Keystone domains (ID or name, comma-list) excluded from audit; takes precedence over `AUDIT_ALLOW_DOMAINS` | |
 | `AUDIT_SINK_BREAKER_ENABLED` | Stop feeding a RabbitMQ sink that is refusing everything (see below) | `true` |
 | `AUDIT_SINK_BREAKER_WINDOW_SECONDS` | Seconds between sink-health samples | `2` |
-| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Seconds the breaker stays open before re-probing | `15` |
+| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Minimum seconds the breaker stays open before re-probing (not a recovery time; see below) | `15` |
+| `AUDIT_SINK_BREAKER_MIN_FAILURES` | New failed submissions a window needs before it counts as failing | `3` |
+| `AUDIT_SINK_BREAKER_FAILING_WINDOWS` | Consecutive failing windows required to open the breaker | `2` |
 
 ### Sink resilience
 
@@ -447,6 +449,25 @@ Both drop reasons mean a real hole in the audit trail. Alert on them:
 ```promql
 sum(rate(prysm_audit_events_dropped_total{reason=~"sink_full|sink_unavailable"}[5m])) > 0
 ```
+
+A pod waiting for an ops-log file that never arrives is silent otherwise, so
+alert on that too — it means a wrong `LOG_FILE_PATH` or `rgw_enable_ops_log`
+left at `false`:
+
+```promql
+min_over_time(radosgw_opslog_waiting_for_file[10m]) > 0
+```
+
+#### Opening is deliberately hard
+
+Because a trip costs up to a minute of audit trail (see below), the breaker does
+not act on a single failure. A sampling window counts as failing only once it
+sees `AUDIT_SINK_BREAKER_MIN_FAILURES` new failed submissions with no successful
+one, and it takes `AUDIT_SINK_BREAKER_FAILING_WINDOWS` consecutive such windows
+to open. Any successful submission resets the count. On a quiet cluster a lone
+transient publish error therefore changes nothing, while a sink that is refusing
+everything still trips within a few seconds, because at the full request rate
+every window clears the threshold.
 
 #### Recovery takes up to a minute, and the cooldown does not shorten it
 
@@ -554,3 +575,4 @@ Full table: [metrics reference](../pkg/producers/opslog/README.md#metrics-collec
 | `prysm_nats_connected` | Gauge | `1` while the NATS connection is up |
 | `prysm_nats_connection_events_total` | Counter | Connection transitions, by `event` |
 | `prysm_nats_publish_failures_total` | Counter | Messages not published, by `kind` and `reason` |
+| `radosgw_opslog_waiting_for_file` | Gauge | `1` while waiting for the ops-log file to be created, `0` once watched |

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -106,4 +108,37 @@ func TestCreateLogWatcher_ReturnsNilWhenFileNeverAppears(t *testing.T) {
 	defer cancel()
 
 	assert.Nil(t, createLogWatcher(ctx, OpsLogConfig{LogFilePath: path}))
+}
+
+// A pod stuck waiting must be visible in metrics, not only in logs.
+func TestWaitForLogFile_ExposesTheWaitAsAGauge(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "never-created.log")
+	opsLogWaitingForFile.Set(0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	require.Error(t, waitForLogFile(ctx, path, 5*time.Millisecond))
+
+	assert.Equal(t, 1.0, gaugeValue(t, opsLogWaitingForFile), "waiting must be observable")
+}
+
+func TestWaitForLogFile_ClearsTheGaugeOnceTheFileExists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ops.log")
+	opsLogWaitingForFile.Set(1)
+
+	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o600))
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, waitForLogFile(ctx, path, 5*time.Millisecond))
+
+	assert.Equal(t, 0.0, gaugeValue(t, opsLogWaitingForFile))
+}
+
+// gaugeValue mirrors counterValue in logrotation_test.go rather than pulling in
+// prometheus/testutil, which is not already a dependency.
+func gaugeValue(t *testing.T, g prometheus.Gauge) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, g.Write(&m))
+	return m.GetGauge().GetValue()
 }

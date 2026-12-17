@@ -29,6 +29,44 @@ const (
 	defaultBreakerCooldown = 15 * time.Second
 )
 
+// Opening the breaker is not free: it drops every audit event until a counter
+// moves again, and the only thing that moves one after an outage is go-bits'
+// one-minute backlog retry. So a trip costs up to a minute of audit trail, and
+// the evidence has to be worth that. A window needs at least
+// defaultBreakerMinFailures new failures to count as failing, and
+// defaultBreakerFailingWindows consecutive such windows to open — which keeps a
+// single transient publish error on a quiet cluster from buying a minute of
+// holes, while still catching a refusing sink within a few seconds.
+const (
+	defaultBreakerMinFailures    = 3
+	defaultBreakerFailingWindows = 2
+)
+
+// AuditSinkDefaults carries the buffer and breaker defaults so the flag layer,
+// the documentation and the runtime fallbacks cannot drift apart. It mirrors
+// DefaultNatsResilienceConfig; the fields below are the single source of truth
+// and the unexported constants exist only as the zero-value fallbacks applied
+// when a config is built in code.
+type AuditSinkDefaults struct {
+	QueueSize      int
+	BreakerWindow  time.Duration
+	Cooldown       time.Duration
+	MinFailures    int
+	FailingWindows int
+}
+
+// DefaultAuditSinkConfig returns the defaults used for --audit-queue-size and
+// the --audit-sink-breaker-* flags.
+func DefaultAuditSinkConfig() AuditSinkDefaults {
+	return AuditSinkDefaults{
+		QueueSize:      defaultAuditQueueSize,
+		BreakerWindow:  defaultBreakerWindow,
+		Cooldown:       defaultBreakerCooldown,
+		MinFailures:    defaultBreakerMinFailures,
+		FailingWindows: defaultBreakerFailingWindows,
+	}
+}
+
 // Names of the two counters audittools registers for itself. They are the only
 // signal prysm has about the state of the RabbitMQ side: the library logs
 // publish failures but exposes no error, no callback and no connection state.
@@ -100,22 +138,37 @@ func (a *asyncAuditor) Record(event audittools.Event) {
 func (a *asyncAuditor) forward() {
 	defer close(a.done)
 	for {
+		// Stop is checked on its own first. In a single select with both cases
+		// ready Go picks at random, so a buffered event could still be handed
+		// to the sink after shutdown had begun — which is not what the drain
+		// below promises.
+		select {
+		case <-a.stop:
+			a.abandonBuffered()
+			return
+		default:
+		}
+
 		select {
 		case event := <-a.events:
 			a.deliver(event)
 		case <-a.stop:
-			// Events still buffered are abandoned rather than delivered: the
-			// sink may be the very thing that is wedged, and a shutdown that
-			// hangs on it is worse than a counted loss. Production never gets
-			// here — the producer runs for the lifetime of the pod.
-			for {
-				select {
-				case <-a.events:
-					auditEventsDropped.WithLabelValues("shutdown").Inc()
-				default:
-					return
-				}
-			}
+			a.abandonBuffered()
+			return
+		}
+	}
+}
+
+// abandonBuffered counts everything still queued as lost instead of delivering
+// it. The sink may be the very thing that is wedged, and a shutdown that hangs
+// on it is worse than a counted loss.
+func (a *asyncAuditor) abandonBuffered() {
+	for {
+		select {
+		case <-a.events:
+			auditEventsDropped.WithLabelValues("shutdown").Inc()
+		default:
+			return
 		}
 	}
 }
@@ -131,11 +184,27 @@ func (a *asyncAuditor) deliver(event audittools.Event) {
 	a.inner.Record(event)
 }
 
+// auditCloseTimeout bounds how long Close waits for the forwarder. It is a
+// variable so tests do not pay it.
+var auditCloseTimeout = 2 * time.Second
+
 // Close stops the forwarder. It is idempotent and safe to call once no further
-// Record calls will be made.
+// Record calls will be made; a Record racing Close is dropped or abandoned, not
+// lost silently, because both paths count what they discard.
+//
+// The wait is bounded. If the forwarder is blocked inside the sink's Record —
+// the wedged sink this wrapper exists to survive — it cannot acknowledge the
+// stop at all, and waiting for it would hang the caller on exactly the failure
+// being guarded against.
 func (a *asyncAuditor) Close() {
 	a.closeOnce.Do(func() { close(a.stop) })
-	<-a.done
+	select {
+	case <-a.done:
+	case <-time.After(auditCloseTimeout):
+		log.Warn().
+			Dur("waited", auditCloseTimeout).
+			Msg("Audit forwarder is still blocked on the sink; abandoning it")
+	}
 }
 
 // auditSinkHealth is a circuit breaker in front of audittools.
@@ -163,6 +232,12 @@ type auditSinkHealth struct {
 	window time.Duration
 	// cooldown is the minimum time the breaker stays open before re-probing.
 	cooldown time.Duration
+	// minFailures is how many new failures a window needs before it counts as
+	// failing at all. Zero or negative means defaultBreakerMinFailures.
+	minFailures float64
+	// failingWindows is how many consecutive failing windows open the breaker.
+	// Zero or negative means defaultBreakerFailingWindows.
+	failingWindows int
 	// now is a test seam; nil means time.Now.
 	now func() time.Time
 
@@ -171,6 +246,21 @@ type auditSinkHealth struct {
 	openedAt                 time.Time
 	sampledAt                time.Time
 	lastSuccess, lastFailure float64
+	failingStreak            int
+}
+
+func (h *auditSinkHealth) minFailureDelta() float64 {
+	if h.minFailures <= 0 {
+		return defaultBreakerMinFailures
+	}
+	return h.minFailures
+}
+
+func (h *auditSinkHealth) windowsToOpen() int {
+	if h.failingWindows <= 0 {
+		return defaultBreakerFailingWindows
+	}
+	return h.failingWindows
 }
 
 func (h *auditSinkHealth) clock() time.Time {
@@ -204,21 +294,32 @@ func (h *auditSinkHealth) healthy() bool {
 	success, failure := h.counts()
 	if !h.sampledAt.IsZero() {
 		switch {
-		case failure > h.lastFailure && success <= h.lastSuccess:
-			// Every event handed over is being refused and queued for a retry
-			// that is not landing either. Stop feeding the backlog.
-			if !h.open {
-				log.Error().
-					Float64("failed_submissions", failure).
-					Msg("Audit sink is refusing events; dropping audit events until it recovers")
-			}
-			h.open = true
-			h.openedAt = now
 		case success > h.lastSuccess:
+			// Anything landing at all means the sink is working. This is checked
+			// first so a retry that logs a failure and then a success reads as
+			// recovery rather than as evidence against the sink.
 			if h.open {
 				log.Info().Msg("Audit sink is accepting events again; resuming audit publishing")
 			}
 			h.open = false
+			h.failingStreak = 0
+		case failure-h.lastFailure >= h.minFailureDelta():
+			// Events handed over are being refused and queued for a retry that
+			// is not landing either. Wait for this to hold over consecutive
+			// windows before cutting the sink off, so one blip does not.
+			h.failingStreak++
+			if h.failingStreak >= h.windowsToOpen() && !h.open {
+				log.Error().
+					Float64("failed_submissions", failure).
+					Int("failing_windows", h.failingStreak).
+					Msg("Audit sink is refusing events; dropping audit events until it recovers")
+				h.open = true
+				h.openedAt = now
+			}
+		default:
+			// Nothing conclusive: too few failures to judge, or a quiet window.
+			// The streak has to be consecutive, so it restarts.
+			h.failingStreak = 0
 		}
 	}
 

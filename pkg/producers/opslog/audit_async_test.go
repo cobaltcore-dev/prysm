@@ -124,6 +124,51 @@ func TestAsyncAuditor_DropsAndCountsWhileTheBreakerIsOpen(t *testing.T) {
 	assert.Empty(t, inner.recorded(), "nothing may be handed to a sink that is refusing everything")
 }
 
+// Close must not hang on the very failure this wrapper exists for: a forwarder
+// blocked inside the sink's Record. Waiting on the forwarder unconditionally
+// made shutdown depend on the wedged sink releasing it, which it may never do.
+func TestAsyncAuditor_CloseReturnsWhileTheSinkIsWedged(t *testing.T) {
+	previous := auditCloseTimeout
+	auditCloseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { auditCloseTimeout = previous })
+
+	inner := &recordingAuditor{block: make(chan struct{})} // never released
+	a := newAsyncAuditor(inner, 4, nil)
+	a.Record(audittools.Event{ReasonCode: 1})
+
+	// Let the forwarder pick it up and block inside Record.
+	time.Sleep(20 * time.Millisecond)
+
+	done := make(chan struct{})
+	go func() { a.Close(); close(done) }()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close deadlocked on a wedged sink")
+	}
+}
+
+// With both the buffer and stop ready, Go's select picks at random, so a plain
+// two-case select could still deliver after shutdown began.
+func TestAsyncAuditor_CloseDoesNotDeliverBufferedEvents(t *testing.T) {
+	inner := &recordingAuditor{block: make(chan struct{})}
+	a := newAsyncAuditor(inner, 64, nil)
+
+	// Fill the buffer while the forwarder is stuck on the first event.
+	for i := 0; i < 32; i++ {
+		a.Record(audittools.Event{ReasonCode: i})
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(inner.block) // release the sink; forwarder is free to race with stop
+	a.Close()
+
+	// Whatever it managed before Close, it must not keep draining afterwards.
+	settled := len(inner.recorded())
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, settled, len(inner.recorded()), "forwarder must be stopped, not still draining")
+}
+
 // ---- breaker logic -------------------------------------------------------
 
 // fakeClock drives the breaker's sampling window without sleeping.
@@ -135,11 +180,80 @@ func (c *fakeClock) add(d time.Duration) { c.t = c.t.Add(d) }
 func newTestBreaker(counts func() (float64, float64)) (*auditSinkHealth, *fakeClock) {
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	return &auditSinkHealth{
-		counts:   counts,
-		window:   2 * time.Second,
-		cooldown: 10 * time.Second,
-		now:      clock.now,
+		counts:         counts,
+		window:         2 * time.Second,
+		cooldown:       10 * time.Second,
+		minFailures:    defaultBreakerMinFailures,
+		failingWindows: defaultBreakerFailingWindows,
+		now:            clock.now,
 	}, clock
+}
+
+// A single transient publish failure on a quiet cluster must not open the
+// breaker. Opening costs 30-60s of dropped audit events, because recovery is
+// only observed when audittools retries its backlog on a one-minute ticker, so
+// a one-off blip would buy a minute of audit holes.
+func TestAuditSinkHealth_IgnoresASingleTransientFailure(t *testing.T) {
+	var success, failure float64
+	h, clock := newTestBreaker(func() (float64, float64) { return success, failure })
+	require.True(t, h.healthy())
+
+	failure = 1
+	clock.add(3 * time.Second)
+	assert.True(t, h.healthy(), "one failure is not a refusing sink")
+
+	// And it stays shut over later quiet windows.
+	for i := 0; i < 5; i++ {
+		clock.add(3 * time.Second)
+		assert.True(t, h.healthy())
+	}
+}
+
+// Below the threshold the breaker stays shut however many windows pass.
+func TestAuditSinkHealth_IgnoresFailuresBelowTheThreshold(t *testing.T) {
+	var success, failure float64
+	h, clock := newTestBreaker(func() (float64, float64) { return success, failure })
+	require.True(t, h.healthy())
+
+	for i := 0; i < 6; i++ {
+		failure++ // one per window, under minFailures
+		clock.add(3 * time.Second)
+		assert.True(t, h.healthy())
+	}
+}
+
+func TestAuditSinkHealth_RequiresConsecutiveFailingWindows(t *testing.T) {
+	var success, failure float64
+	h, clock := newTestBreaker(func() (float64, float64) { return success, failure })
+	require.True(t, h.healthy())
+
+	failure = 50
+	clock.add(3 * time.Second)
+	assert.True(t, h.healthy(), "one bad window is not yet a verdict")
+
+	failure = 100
+	clock.add(3 * time.Second)
+	assert.False(t, h.healthy(), "a second consecutive bad window opens the breaker")
+}
+
+// A burst of failures that recovers on its own must leave the breaker shut,
+// rather than opening on the next unrelated failure.
+func TestAuditSinkHealth_SuccessResetsTheFailingStreak(t *testing.T) {
+	var success, failure float64
+	h, clock := newTestBreaker(func() (float64, float64) { return success, failure })
+	require.True(t, h.healthy())
+
+	failure = 50
+	clock.add(3 * time.Second)
+	require.True(t, h.healthy())
+
+	success = 10 // the sink is working again
+	clock.add(3 * time.Second)
+	require.True(t, h.healthy())
+
+	failure = 100 // a fresh bad window starts the count over
+	clock.add(3 * time.Second)
+	assert.True(t, h.healthy(), "the streak must restart after a success")
 }
 
 func TestAuditSinkHealth_StartsHealthy(t *testing.T) {
@@ -156,7 +270,13 @@ func TestAuditSinkHealth_OpensWhenFailuresClimbWithoutSuccesses(t *testing.T) {
 
 	require.True(t, h.healthy()) // first call only samples
 
+	// Two consecutive failing windows, which is what the breaker now requires
+	// before it will stop feeding the sink.
 	failure = 50
+	clock.add(3 * time.Second)
+	require.True(t, h.healthy())
+
+	failure = 100
 	clock.add(3 * time.Second)
 	assert.False(t, h.healthy(), "failures climbing with no successes means the sink is refusing everything")
 }
@@ -180,6 +300,9 @@ func TestAuditSinkHealth_ReopensWhileTheSinkIsStillBroken(t *testing.T) {
 
 	failure = 50
 	clock.add(3 * time.Second)
+	require.True(t, h.healthy())
+	failure = 100
+	clock.add(3 * time.Second)
 	require.False(t, h.healthy())
 
 	// Cooldown elapses but the sink is no better: stay open.
@@ -194,6 +317,9 @@ func TestAuditSinkHealth_ClosesOnceTheSinkRecovers(t *testing.T) {
 	require.True(t, h.healthy())
 
 	failure = 50
+	clock.add(3 * time.Second)
+	require.True(t, h.healthy())
+	failure = 100
 	clock.add(3 * time.Second)
 	require.False(t, h.healthy())
 

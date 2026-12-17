@@ -197,7 +197,9 @@ prysm local-producer ops-log \
 | `AUDIT_DENY_DOMAINS`         | Keystone domains (ID or name, comma-list) excluded; precedes `AUDIT_ALLOW_DOMAINS`. |
 | `AUDIT_SINK_BREAKER_ENABLED` | Stop feeding a RabbitMQ sink that is refusing everything (default true). |
 | `AUDIT_SINK_BREAKER_WINDOW_SECONDS` | Seconds between sink-health samples (default 2). |
-| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Seconds the breaker stays open before re-probing (default 15). |
+| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Minimum seconds the breaker stays open before re-probing (default 15). Not a recovery time. |
+| `AUDIT_SINK_BREAKER_MIN_FAILURES` | New failed submissions a window needs before it counts as failing (default 3). |
+| `AUDIT_SINK_BREAKER_FAILING_WINDOWS` | Consecutive failing windows required to open the breaker (default 2). |
 | `NATS_MAX_RECONNECTS`        | Reconnect attempts; 0 or negative = unlimited (default -1). |
 | `NATS_RECONNECT_WAIT_SECONDS` | Wait between reconnect attempts (default 2).    |
 | `NATS_CONNECT_TIMEOUT_SECONDS` | Timeout for one connect attempt (default 5).   |
@@ -473,6 +475,11 @@ is attributed afterwards.
     while `audittools_successful_submissions` stays flat, and resumes when
     successes move again.
   - `shutdown` - buffered but not delivered before the producer stopped.
+
+The breaker needs `AUDIT_SINK_BREAKER_MIN_FAILURES` new failures in a window,
+over `AUDIT_SINK_BREAKER_FAILING_WINDOWS` consecutive windows, before it opens,
+and any success resets the count. Opening costs up to a minute of audit trail,
+so a single transient publish error must not buy that.
 
 Two limits of these counters are worth knowing before relying on them.
 

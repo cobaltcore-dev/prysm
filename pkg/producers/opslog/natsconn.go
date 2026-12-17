@@ -106,6 +106,13 @@ func natsOptions(cfg OpsLogConfig) []nats.Option {
 		// with it, so nothing was left to report why.
 		nats.RetryOnFailedConnect(true),
 
+		// This fires for the first successful connection even when the server was
+		// unreachable at startup and RetryOnFailedConnect handed back a pending
+		// connection: nats.go's doReconnect picks ConnectedCB over ReconnectedCB
+		// while its initc flag is still set, precisely so the first connect is
+		// reported as a connect. So "connected" is never missing in front of a
+		// "reconnected", and treating the first reconnect as a connect here
+		// would double-count it.
 		nats.ConnectHandler(func(nc *nats.Conn) {
 			natsConnected.Set(1)
 			natsConnectionEvents.WithLabelValues("connected").Inc()
