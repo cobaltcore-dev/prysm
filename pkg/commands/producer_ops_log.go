@@ -7,6 +7,7 @@ package commands
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/cobaltcore-dev/prysm/pkg/producers/opslog"
 	"github.com/rs/zerolog"
@@ -31,6 +32,17 @@ var (
 	opsIgnoreAnonymousRequests bool
 	opsPromIntervalSeconds     int
 
+	// NATS resilience flags. Defaults live in
+	// opslog.DefaultNatsResilienceConfig and are read from there so the two
+	// cannot drift apart.
+	opsNatsMaxReconnects       int
+	opsNatsReconnectWaitSecs   int
+	opsNatsConnectTimeoutSecs  int
+	opsNatsPingIntervalSecs    int
+	opsNatsMaxPingsOutstanding int
+	opsNatsFlusherTimeoutSecs  int
+	opsNatsReconnectBufSize    int
+
 	// Audit flags
 	opsAuditEnabled           bool
 	opsAuditRabbitMQURL       string
@@ -46,6 +58,11 @@ var (
 	opsAuditSkipBuckets       string
 	opsAuditAllowDomains      string
 	opsAuditDenyDomains       string
+	opsAuditBreakerEnabled    bool
+	opsAuditBreakerWindowSecs int
+	opsAuditBreakerCooldownS  int
+	opsAuditBreakerMinFails   int
+	opsAuditBreakerFailWins   int
 
 	// Shortcut config
 	opsTrackEverything bool
@@ -142,12 +159,21 @@ Then restart all RadosGW daemons:
 Following this configuration change, the RadosGW will log operations to the file /var/log/ceph/ceph-rgw-ops.json.log.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		config := opslog.OpsLogConfig{
-			LogFilePath:               opsLogFilePath,
-			TruncateLogOnStart:        opsTruncateLogOnStart,
-			SocketPath:                opsSocketPath,
-			NatsURL:                   opsNatsURL,
-			NatsSubject:               opsNatsSubject,
-			NatsMetricsSubject:        opsNatsMetricsSubject,
+			LogFilePath:        opsLogFilePath,
+			TruncateLogOnStart: opsTruncateLogOnStart,
+			SocketPath:         opsSocketPath,
+			NatsURL:            opsNatsURL,
+			NatsSubject:        opsNatsSubject,
+			NatsMetricsSubject: opsNatsMetricsSubject,
+			NatsResilience: opslog.NatsResilienceConfig{
+				MaxReconnects:       opsNatsMaxReconnects,
+				ReconnectWait:       time.Duration(opsNatsReconnectWaitSecs) * time.Second,
+				ConnectTimeout:      time.Duration(opsNatsConnectTimeoutSecs) * time.Second,
+				PingInterval:        time.Duration(opsNatsPingIntervalSecs) * time.Second,
+				MaxPingsOutstanding: opsNatsMaxPingsOutstanding,
+				FlusherTimeout:      time.Duration(opsNatsFlusherTimeoutSecs) * time.Second,
+				ReconnectBufSize:    opsNatsReconnectBufSize,
+			},
 			LogToStdout:               opsLogToStdout,
 			LogPrettyPrint:            opsLogPrettyPrint,
 			LogRetentionDays:          opsLogRetentionDays,
@@ -233,20 +259,25 @@ Following this configuration change, the RadosGW will log operations to the file
 				TrackLatencyPerBucketAndMethod: opsTrackLatencyPerBucketAndMethod,
 			},
 			AuditSink: opslog.AuditSinkConfig{
-				Enabled:           opsAuditEnabled,
-				RabbitMQURL:       opsAuditRabbitMQURL,
-				RabbitMQUsername:  opsAuditRabbitMQUsername,
-				RabbitMQPassword:  opsAuditRabbitMQPassword,
-				QueueName:         opsAuditQueueName,
-				InternalQueueSize: opsAuditInternalQueueSize,
-				Debug:             opsAuditDebug,
-				RequireTenant:     opsAuditRequireTenant,
-				Region:            opsAuditRegion,
-				ObserverName:      opsAuditObserverName,
-				IncludeReads:      opsAuditIncludeReads,
-				SkipBuckets:       opsAuditSkipBuckets,
-				AllowDomains:      opsAuditAllowDomains,
-				DenyDomains:       opsAuditDenyDomains,
+				Enabled:               opsAuditEnabled,
+				RabbitMQURL:           opsAuditRabbitMQURL,
+				RabbitMQUsername:      opsAuditRabbitMQUsername,
+				RabbitMQPassword:      opsAuditRabbitMQPassword,
+				QueueName:             opsAuditQueueName,
+				InternalQueueSize:     opsAuditInternalQueueSize,
+				Debug:                 opsAuditDebug,
+				RequireTenant:         opsAuditRequireTenant,
+				Region:                opsAuditRegion,
+				ObserverName:          opsAuditObserverName,
+				IncludeReads:          opsAuditIncludeReads,
+				SkipBuckets:           opsAuditSkipBuckets,
+				AllowDomains:          opsAuditAllowDomains,
+				DenyDomains:           opsAuditDenyDomains,
+				BreakerEnabled:        opsAuditBreakerEnabled,
+				BreakerWindow:         time.Duration(opsAuditBreakerWindowSecs) * time.Second,
+				BreakerCooldown:       time.Duration(opsAuditBreakerCooldownS) * time.Second,
+				BreakerMinFailures:    opsAuditBreakerMinFails,
+				BreakerFailingWindows: opsAuditBreakerFailWins,
 			},
 		}
 
@@ -581,6 +612,13 @@ func mergeOpsLogConfigWithEnv(cfg opslog.OpsLogConfig) opslog.OpsLogConfig {
 	cfg.NatsURL = getEnv("NATS_URL", cfg.NatsURL)
 	cfg.NatsSubject = getEnv("NATS_SUBJECT", cfg.NatsSubject)
 	cfg.NatsMetricsSubject = getEnv("NATS_METRICS_SUBJECT", cfg.NatsMetricsSubject)
+	cfg.NatsResilience.MaxReconnects = getEnvInt("NATS_MAX_RECONNECTS", cfg.NatsResilience.MaxReconnects)
+	cfg.NatsResilience.ReconnectWait = getEnvSeconds("NATS_RECONNECT_WAIT_SECONDS", cfg.NatsResilience.ReconnectWait)
+	cfg.NatsResilience.ConnectTimeout = getEnvSeconds("NATS_CONNECT_TIMEOUT_SECONDS", cfg.NatsResilience.ConnectTimeout)
+	cfg.NatsResilience.PingInterval = getEnvSeconds("NATS_PING_INTERVAL_SECONDS", cfg.NatsResilience.PingInterval)
+	cfg.NatsResilience.MaxPingsOutstanding = getEnvInt("NATS_MAX_PINGS_OUTSTANDING", cfg.NatsResilience.MaxPingsOutstanding)
+	cfg.NatsResilience.FlusherTimeout = getEnvSeconds("NATS_FLUSHER_TIMEOUT_SECONDS", cfg.NatsResilience.FlusherTimeout)
+	cfg.NatsResilience.ReconnectBufSize = getEnvInt("NATS_RECONNECT_BUF_SIZE_BYTES", cfg.NatsResilience.ReconnectBufSize)
 	cfg.LogToStdout = getEnvBool("LOG_TO_STDOUT", cfg.LogToStdout)
 	cfg.LogPrettyPrint = getEnvBool("LOG_PRETTY_PRINT", cfg.LogPrettyPrint)
 	cfg.LogRetentionDays = getEnvInt("LOG_RETENTION_DAYS", cfg.LogRetentionDays)
@@ -681,6 +719,11 @@ func mergeOpsLogConfigWithEnv(cfg opslog.OpsLogConfig) opslog.OpsLogConfig {
 	cfg.AuditSink.DenyDomains = getEnv("AUDIT_DENY_DOMAINS", cfg.AuditSink.DenyDomains)
 	cfg.AuditSink.InternalQueueSize = getEnvInt("AUDIT_QUEUE_SIZE", cfg.AuditSink.InternalQueueSize)
 	cfg.AuditSink.Debug = getEnvBool("AUDIT_DEBUG", cfg.AuditSink.Debug)
+	cfg.AuditSink.BreakerEnabled = getEnvBool("AUDIT_SINK_BREAKER_ENABLED", cfg.AuditSink.BreakerEnabled)
+	cfg.AuditSink.BreakerWindow = getEnvSeconds("AUDIT_SINK_BREAKER_WINDOW_SECONDS", cfg.AuditSink.BreakerWindow)
+	cfg.AuditSink.BreakerCooldown = getEnvSeconds("AUDIT_SINK_BREAKER_COOLDOWN_SECONDS", cfg.AuditSink.BreakerCooldown)
+	cfg.AuditSink.BreakerMinFailures = getEnvInt("AUDIT_SINK_BREAKER_MIN_FAILURES", cfg.AuditSink.BreakerMinFailures)
+	cfg.AuditSink.BreakerFailingWindows = getEnvInt("AUDIT_SINK_BREAKER_FAILING_WINDOWS", cfg.AuditSink.BreakerFailingWindows)
 
 	return cfg
 }
@@ -692,6 +735,19 @@ func init() {
 	opsLogCmd.Flags().StringVar(&opsNatsURL, "nats-url", "", "NATS server URL")
 	opsLogCmd.Flags().StringVar(&opsNatsSubject, "nats-subject", "rgw.s3.ops", "NATS subject to publish results")
 	opsLogCmd.Flags().StringVar(&opsNatsMetricsSubject, "nats-metrics-subject", "rgw.s3.ops.aggregated.metrics", "NATS subject to publish aggregated metrics")
+
+	// NATS resilience. The nats.go defaults are built for a client that can
+	// afford to give up; a sidecar next to RadosGW cannot. Defaults are taken
+	// from DefaultNatsResilienceConfig so flag help and behaviour agree.
+	natsDefaults := opslog.DefaultNatsResilienceConfig()
+	auditDefaults := opslog.DefaultAuditSinkConfig()
+	opsLogCmd.Flags().IntVar(&opsNatsMaxReconnects, "nats-max-reconnects", natsDefaults.MaxReconnects, "Maximum NATS reconnect attempts; negative or 0 means unlimited (the library default of 60 kills publishing after a ~2 minute outage)")
+	opsLogCmd.Flags().IntVar(&opsNatsReconnectWaitSecs, "nats-reconnect-wait-seconds", int(natsDefaults.ReconnectWait.Seconds()), "Seconds to wait between NATS reconnect attempts")
+	opsLogCmd.Flags().IntVar(&opsNatsConnectTimeoutSecs, "nats-connect-timeout-seconds", int(natsDefaults.ConnectTimeout.Seconds()), "Timeout in seconds for a single NATS connect attempt")
+	opsLogCmd.Flags().IntVar(&opsNatsPingIntervalSecs, "nats-ping-interval-seconds", int(natsDefaults.PingInterval.Seconds()), "Seconds between NATS keepalive pings; with --nats-max-pings-outstanding this bounds how long a half-open connection goes unnoticed")
+	opsLogCmd.Flags().IntVar(&opsNatsMaxPingsOutstanding, "nats-max-pings-outstanding", natsDefaults.MaxPingsOutstanding, "Unanswered NATS pings tolerated before the connection is considered stale")
+	opsLogCmd.Flags().IntVar(&opsNatsFlusherTimeoutSecs, "nats-flusher-timeout-seconds", int(natsDefaults.FlusherTimeout.Seconds()), "Seconds a NATS write flush may block before failing; bounds how long a stalled server can stall publishing")
+	opsLogCmd.Flags().IntVar(&opsNatsReconnectBufSize, "nats-reconnect-buf-size-bytes", natsDefaults.ReconnectBufSize, "Bytes buffered while NATS is disconnected; publishes past it fail fast and are counted instead of growing memory")
 	opsLogCmd.Flags().BoolVar(&opsLogToStdout, "log-to-stdout", false, "Log operations to stdout instead of a file")
 	opsLogCmd.Flags().BoolVar(&opsLogPrettyPrint, "log-pretty-print", false, "Enable pretty printing for log output")
 	opsLogCmd.Flags().IntVar(&opsLogRetentionDays, "log-retention-days", 1, "Number of days to retain old log files")
@@ -724,7 +780,7 @@ func init() {
 	opsLogCmd.Flags().StringVar(&opsAuditRabbitMQUsername, "audit-rabbitmq-username", "", "RabbitMQ username; overrides any userinfo in --audit-rabbitmq-url (e.g. sourced from a Vault entry)")
 	opsLogCmd.Flags().StringVar(&opsAuditRabbitMQPassword, "audit-rabbitmq-password", "", "RabbitMQ password; overrides any userinfo in --audit-rabbitmq-url (e.g. sourced from a Vault entry)")
 	opsLogCmd.Flags().StringVar(&opsAuditQueueName, "audit-queue-name", "keystone.notifications.info", "RabbitMQ queue name for audit events")
-	opsLogCmd.Flags().IntVar(&opsAuditInternalQueueSize, "audit-queue-size", 20, "Internal queue size for audit events")
+	opsLogCmd.Flags().IntVar(&opsAuditInternalQueueSize, "audit-queue-size", auditDefaults.QueueSize, "Audit events buffered in prysm before the RabbitMQ sink; events arriving when it is full are dropped and counted as prysm_audit_events_dropped_total{reason=\"sink_full\"}. Larger than audittools' internal 20 because filling this buffer drops rather than stalling ingestion")
 	opsLogCmd.Flags().BoolVar(&opsAuditDebug, "audit-debug", false, "Log published audit events for debugging")
 	opsLogCmd.Flags().BoolVar(&opsAuditRequireTenant, "audit-require-tenant", true, "Drop audit events that have neither a project_id nor a domain_id (the audit consumer rejects them)")
 	opsLogCmd.Flags().StringVar(&opsAuditRegion, "audit-region", "", "Static region stamped onto each audit event (the ops log has none); empty = not stamped")
@@ -733,6 +789,11 @@ func init() {
 	opsLogCmd.Flags().StringVar(&opsAuditSkipBuckets, "audit-skip-buckets", "hermes", "Comma-separated, case-insensitive bucket names excluded from audit (loop prevention for the Hermes audit bucket)")
 	opsLogCmd.Flags().StringVar(&opsAuditAllowDomains, "audit-allow-domains", "", "Comma-separated Keystone domains (ID or name) to audit; if set, only these domains are published. Empty = all domains")
 	opsLogCmd.Flags().StringVar(&opsAuditDenyDomains, "audit-deny-domains", "", "Comma-separated Keystone domains (ID or name) excluded from audit; takes precedence over --audit-allow-domains")
+	opsLogCmd.Flags().BoolVar(&opsAuditBreakerEnabled, "audit-sink-breaker", true, "Stop handing events to a RabbitMQ sink that is refusing all of them. go-bits retries every failed publish from an unbounded in-memory slice, so an outage otherwise grows it at the full request rate until the pod is OOM-killed")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerWindowSecs, "audit-sink-breaker-window-seconds", int(auditDefaults.BreakerWindow.Seconds()), "Seconds between sink-health samples; bounds how much traffic reaches the retry backlog before the breaker opens")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerCooldownS, "audit-sink-breaker-cooldown-seconds", int(auditDefaults.Cooldown.Seconds()), "Seconds the audit sink breaker stays open before re-probing. This is a minimum, not a recovery time: the breaker can only see recovery once audittools retries its backlog, which it does once a minute")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerMinFails, "audit-sink-breaker-min-failures", auditDefaults.MinFailures, "New failed submissions a sampling window needs before it counts as failing. Keeps a single transient publish error on a quiet cluster from opening the breaker and costing a minute of audit trail")
+	opsLogCmd.Flags().IntVar(&opsAuditBreakerFailWins, "audit-sink-breaker-failing-windows", auditDefaults.FailingWindows, "Consecutive failing windows required before the audit sink breaker opens")
 
 	// Shortcut flag
 	opsLogCmd.Flags().BoolVar(&opsTrackEverything, "track-everything", false, "Enable detailed tracking for all metric types (efficient mode)")

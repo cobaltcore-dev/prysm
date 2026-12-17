@@ -4,6 +4,8 @@
 
 package opslog
 
+import "time"
+
 // AuditSinkConfig defines the RabbitMQ audit sink configuration.
 type AuditSinkConfig struct {
 	Enabled     bool   `mapstructure:"enabled"`
@@ -13,11 +15,37 @@ type AuditSinkConfig struct {
 	// the URL. This lets the username and password be supplied as two separate
 	// values (e.g. two Vault entries synced into a Secret) instead of being
 	// baked into a single connection string.
-	RabbitMQUsername  string `mapstructure:"rabbitmq_username"`
-	RabbitMQPassword  string `mapstructure:"rabbitmq_password"`
-	QueueName         string `mapstructure:"queue_name"`
-	InternalQueueSize int    `mapstructure:"internal_queue_size"` // Optional, defaults to 20
-	Debug             bool   `mapstructure:"debug"`               // Log published events
+	RabbitMQUsername string `mapstructure:"rabbitmq_username"`
+	RabbitMQPassword string `mapstructure:"rabbitmq_password"`
+	QueueName        string `mapstructure:"queue_name"`
+	// InternalQueueSize bounds prysm's own non-blocking buffer in front of the
+	// sink. audittools hardcodes its channel at 20 and offers no option for it,
+	// so this value is applied by prysm's wrapper (see asyncAuditor), not
+	// passed through. Events arriving once the buffer is full are dropped and
+	// counted as prysm_audit_events_dropped_total{reason="sink_full"} — never
+	// queued, because blocking here stalls ops-log ingestion itself.
+	InternalQueueSize int  `mapstructure:"internal_queue_size"`
+	Debug             bool `mapstructure:"debug"` // Log published events
+	// BreakerEnabled stops handing events to a sink that is refusing all of
+	// them. go-bits retries every failed publish from an unbounded in-memory
+	// slice, so a RabbitMQ outage otherwise grows that slice at the full S3
+	// request rate until the sidecar is OOM-killed. The --audit-sink-breaker
+	// flag defaults to true; the zero value here is false so a config built in
+	// code opts in explicitly.
+	BreakerEnabled bool `mapstructure:"breaker_enabled"`
+	// BreakerWindow bounds how often the sink-health probe reads audittools'
+	// submission counters; the forwarder consults it per event.
+	BreakerWindow time.Duration `mapstructure:"breaker_window"`
+	// BreakerCooldown is how long the breaker stays open before re-probing.
+	BreakerCooldown time.Duration `mapstructure:"breaker_cooldown"`
+	// BreakerMinFailures is how many new failed submissions a window needs
+	// before it counts as failing. Below this the sink is treated as healthy,
+	// which keeps a single transient publish error from costing a minute of
+	// audit trail on a low-traffic cluster.
+	BreakerMinFailures int `mapstructure:"breaker_min_failures"`
+	// BreakerFailingWindows is how many consecutive failing windows open the
+	// breaker.
+	BreakerFailingWindows int `mapstructure:"breaker_failing_windows"`
 	// RequireTenant drops audit events that carry neither a project_id nor a
 	// domain_id before publishing (the audit consumer rejects such events).
 	RequireTenant bool `mapstructure:"require_tenant"`
@@ -49,13 +77,17 @@ type AuditSinkConfig struct {
 }
 
 type OpsLogConfig struct {
-	LogFilePath               string
-	TruncateLogOnStart        bool
-	SocketPath                string
-	NatsURL                   string
-	NatsSubject               string
-	NatsMetricsSubject        string
-	UseNats                   bool
+	LogFilePath        string
+	TruncateLogOnStart bool
+	SocketPath         string
+	NatsURL            string
+	NatsSubject        string
+	NatsMetricsSubject string
+	UseNats            bool
+	// NatsResilience tunes reconnect and stall behaviour. Zero values fall
+	// back to DefaultNatsResilienceConfig, so an unset env var cannot hand the
+	// client a 0s ping interval.
+	NatsResilience            NatsResilienceConfig
 	LogToStdout               bool
 	LogPrettyPrint            bool
 	LogRetentionDays          int   // Number of days to keep old log files

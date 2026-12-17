@@ -54,15 +54,29 @@ func InitAuditor(ctx context.Context, cfg AuditSinkConfig, registry prometheus.R
 	}
 
 	queueSize := cfg.InternalQueueSize
-	if queueSize == 0 {
-		queueSize = 20 // Default from audittools
+	if queueSize <= 0 {
+		queueSize = defaultAuditQueueSize
 	}
+
+	exposed := registry
+	if exposed == nil {
+		// audittools' own default. Named explicitly because the breaker needs
+		// the same collectors in its private registry, which rules out letting
+		// the library pick.
+		exposed = prometheus.DefaultRegisterer
+	}
+
+	// audittools registers audittools_{successful,failed}_submissions and hands
+	// neither counter back, so the only way to read them is to gather them by
+	// name. Tee the registrations: `exposed` keeps them on /metrics exactly as
+	// before, `probe` is a private registry small enough to gather on a timer.
+	probe := prometheus.NewRegistry()
 
 	auditor, err := audittools.NewAuditor(ctx, audittools.AuditorOpts{
 		ConnectionURL: connectionURL,
 		QueueName:     cfg.QueueName,
 		Observer:      buildObserver(cfg),
-		Registry:      registry,
+		Registry:      teeRegisterer{exposed: exposed, private: probe},
 	})
 
 	if err != nil {
@@ -70,13 +84,38 @@ func InitAuditor(ctx context.Context, cfg AuditSinkConfig, registry prometheus.R
 		return audittools.NewNullAuditor()
 	}
 
+	var health *auditSinkHealth
+	if cfg.BreakerEnabled {
+		health = &auditSinkHealth{
+			counts:         func() (float64, float64) { return auditSubmissionCounts(probe) },
+			window:         firstPositiveDuration(cfg.BreakerWindow, defaultBreakerWindow),
+			cooldown:       firstPositiveDuration(cfg.BreakerCooldown, defaultBreakerCooldown),
+			minFailures:    float64(cfg.BreakerMinFailures), // <= 0 falls back internally
+			failingWindows: cfg.BreakerFailingWindows,
+		}
+	}
+
 	log.Info().
 		Str("queue", cfg.QueueName).
 		Int("buffer_size", queueSize).
+		Bool("breaker_enabled", cfg.BreakerEnabled).
 		Bool("debug", cfg.Debug).
 		Msg("Audit trail initialized successfully")
 
-	return auditor
+	// The wrapper is what keeps a stalled RabbitMQ from stalling ops-log
+	// ingestion: audittools' Record is a blocking send onto a 20-slot channel,
+	// and prysm calls it from the single goroutine that also reads the log,
+	// updates metrics, publishes to NATS and triggers rotation.
+	return newAsyncAuditor(auditor, queueSize, health)
+}
+
+// firstPositiveDuration returns value when it is set, else fallback. Env
+// parsing leaves zeroes behind for anything absent.
+func firstPositiveDuration(value, fallback time.Duration) time.Duration {
+	if value > 0 {
+		return value
+	}
+	return fallback
 }
 
 // buildRabbitMQConnectionURL injects an explicit username/password into the

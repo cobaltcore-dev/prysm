@@ -159,24 +159,57 @@ type rateLimitedLogger struct {
 	suppressed int
 }
 
-func (l *rateLimitedLogger) warn(err error, raw []byte) {
+// allow reports whether this call may log, and how many calls it suppressed
+// since the last one that did. It is the shared gate behind warn and warnf, so
+// every rate-limited site in this package reports its own suppressed count
+// rather than silently discarding it.
+func (l *rateLimitedLogger) allow() (ok bool, suppressed int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	now := time.Now()
 	if !l.last.IsZero() && now.Sub(l.last) < l.interval {
 		l.suppressed++
+		return false, 0
+	}
+
+	suppressed = l.suppressed
+	l.last = now
+	l.suppressed = 0
+	return true, suppressed
+}
+
+func (l *rateLimitedLogger) warn(err error, raw []byte) {
+	ok, suppressed := l.allow()
+	if !ok {
 		return
 	}
 
 	ev := log.Warn().Err(err)
-	if l.suppressed > 0 {
-		ev = ev.Int("suppressed", l.suppressed)
+	if suppressed > 0 {
+		ev = ev.Int("suppressed", suppressed)
 	}
 	ev.Str("sample", sampleBytes(raw, 256)).Msg("Skipping malformed ops-log entry")
+}
 
-	l.last = now
-	l.suppressed = 0
+// warnf emits an arbitrary rate-limited warning with string fields attached.
+// Empty values are omitted so a missing field does not add a noisy empty key.
+func (l *rateLimitedLogger) warnf(err error, msg string, fields map[string]string) {
+	ok, suppressed := l.allow()
+	if !ok {
+		return
+	}
+
+	ev := log.Warn().Err(err)
+	if suppressed > 0 {
+		ev = ev.Int("suppressed", suppressed)
+	}
+	for k, v := range fields {
+		if v != "" {
+			ev = ev.Str(k, v)
+		}
+	}
+	ev.Msg(msg)
 }
 
 // sampleBytes returns at most maxLen bytes of b as a string, marking truncation.

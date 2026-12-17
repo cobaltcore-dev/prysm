@@ -98,6 +98,20 @@ var (
 		[]string{"reason"},
 	)
 
+	// opsLogWaitingForFile is 1 while the producer is waiting for the ops-log
+	// file to be created, 0 once it is being watched.
+	//
+	// Without it a wrong LOG_FILE_PATH, or rgw_enable_ops_log left at false,
+	// looks exactly like a healthy idle pod: the container is up, Prometheus
+	// answers, no entries ever arrive, and the only evidence is a rate-limited
+	// log line nobody is grepping for.
+	opsLogWaitingForFile = prometheus.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "radosgw_opslog_waiting_for_file",
+			Help: "1 while waiting for the ops-log file to be created, 0 once it is watched",
+		},
+	)
+
 	// opsLogBytesArchived is the volume written to rotated files.
 	opsLogBytesArchived = prometheus.NewCounter(
 		prometheus.CounterOpts{
@@ -115,5 +129,6 @@ func registerIntakeMetrics() {
 		opsLogRotationsSkipped,
 		opsLogBytesDiscarded,
 		opsLogBytesArchived,
+		opsLogWaitingForFile,
 	)
 }

@@ -287,7 +287,7 @@ kubectl -n rook-ceph create secret generic prysm-sidecar-env \
   --from-literal=AUDIT_ENABLED="true" \
   --from-literal=AUDIT_RABBITMQ_URL="amqp://user:password@rabbitmq.rook-ceph.svc:5672" \
   --from-literal=AUDIT_QUEUE_NAME="keystone.notifications.info" \
-  --from-literal=AUDIT_QUEUE_SIZE="20" \
+  --from-literal=AUDIT_QUEUE_SIZE="1024" \
   --from-literal=AUDIT_DEBUG="false" \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
@@ -313,10 +313,10 @@ curl -s http://localhost:9090/metrics | grep audittools
 ### How the audit trail works
 
 - **Non-blocking.** Audit publishing never stalls log processing.
-- **Buffered.** 20-event internal queue (configurable via `AUDIT_QUEUE_SIZE`).
+- **Buffered.** 1024-event internal queue (configurable via `AUDIT_QUEUE_SIZE`).
 - **Auto-retry.** Failed events retry every minute.
 - **Graceful startup.** If RabbitMQ is unreachable at boot, the producer starts with a no-op auditor and logs a warning.
-- **Connection recovery.** If RabbitMQ drops mid-operation, events buffer in memory and flush when it comes back.
+- **Connection recovery.** If RabbitMQ drops mid-operation, events buffer in memory and flush when it comes back. Recovery is not instant: see [Sink resilience](#sink-resilience).
 
 **Watch out:** retries are unbounded and buffered events are not capped. During long RabbitMQ outages, memory grows with the backlog. Monitor `audittools_failed_submissions` and RabbitMQ availability.
 
@@ -362,8 +362,8 @@ other unmapped operations are published with the `unknown` action.
 | `SOCKET_PATH` | Unix socket for live ops logs | |
 | `MAX_LOG_FILE_SIZE` | Max log file size (MB) before rotation | `1024` |
 | `ARCHIVE_ROTATED_LOGS` | Keep a copy of the consumed log on rotation (costs I/O) | `false` |
-| `LOG_RETENTION_DAYS` | Days to keep rotated logs | |
-| `TRUNCATE_LOG_ON_START` | Rotate log at startup | `false` |
+| `LOG_RETENTION_DAYS` | Days to keep rotated logs; `0` disables retention entirely | `1` |
+| `TRUNCATE_LOG_ON_START` | Rotate log at startup | `true` |
 | `PROMETHEUS_ENABLED` | Enable metrics endpoint | `false` |
 | `PROMETHEUS_PORT` | HTTP port for metrics | `8080` |
 | `PROMETHEUS_INTERVAL` | Metrics update interval (seconds) | |
@@ -379,7 +379,7 @@ other unmapped operations are published with the `unknown` action.
 | `AUDIT_RABBITMQ_USERNAME` | Username; overrides URL userinfo (e.g. from Vault) | |
 | `AUDIT_RABBITMQ_PASSWORD` | Password; overrides URL userinfo | |
 | `AUDIT_QUEUE_NAME` | Queue name (`dataplane.audit` → durable queue) | `keystone.notifications.info` |
-| `AUDIT_QUEUE_SIZE` | Internal event buffer size | `20` |
+| `AUDIT_QUEUE_SIZE` | Audit events buffered in prysm before the sink; overflow is dropped and counted as `sink_full` | `1024` |
 | `AUDIT_DEBUG` | Log published events | `false` |
 | `AUDIT_REQUIRE_TENANT` | Drop events lacking `project_id`/`domain_id` (counted in `prysm_audit_events_dropped_total`) | `true` |
 | `AUDIT_OBSERVER_NAME` | CADF observer name (storage service) | `radosgw` |
@@ -388,6 +388,129 @@ other unmapped operations are published with the `unknown` action.
 | `AUDIT_SKIP_BUCKETS` | Buckets excluded from audit (comma-list, loop prevention) | `hermes` |
 | `AUDIT_ALLOW_DOMAINS` | Keystone domains (ID or name, comma-list) to audit; if set, only these are published (counted as `domain_filtered`) | |
 | `AUDIT_DENY_DOMAINS` | Keystone domains (ID or name, comma-list) excluded from audit; takes precedence over `AUDIT_ALLOW_DOMAINS` | |
+| `AUDIT_SINK_BREAKER_ENABLED` | Stop feeding a RabbitMQ sink that is refusing everything (see below) | `true` |
+| `AUDIT_SINK_BREAKER_WINDOW_SECONDS` | Seconds between sink-health samples | `2` |
+| `AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` | Minimum seconds the breaker stays open before re-probing (not a recovery time; see below) | `15` |
+| `AUDIT_SINK_BREAKER_MIN_FAILURES` | New failed submissions a window needs before it counts as failing | `3` |
+| `AUDIT_SINK_BREAKER_FAILING_WINDOWS` | Consecutive failing windows required to open the breaker | `2` |
+
+### Sink resilience
+
+A RabbitMQ or NATS outage must not touch anything but its own sink. Ops-log
+ingestion, Prometheus metrics, log rotation and the other sink keep running,
+because rotation is the only thing keeping `/var/log/ceph` bounded and losing it
+to an unrelated broker outage fills the volume.
+
+Two defaults in the libraries prysm uses are wrong for a sidecar and are
+overridden here. `nats.go` gives up after 60 reconnects, so a NATS outage past
+roughly two minutes used to kill publishing until the pod restarted; and it
+pings every 2 minutes with 2 outstanding, so a half-open socket went unnoticed
+for about four minutes while publishes vanished into it.
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `NATS_MAX_RECONNECTS` | Reconnect attempts; `0` or negative = unlimited | `-1` |
+| `NATS_RECONNECT_WAIT_SECONDS` | Wait between reconnect attempts | `2` |
+| `NATS_CONNECT_TIMEOUT_SECONDS` | Timeout for one connect attempt | `5` |
+| `NATS_PING_INTERVAL_SECONDS` | Keepalive ping interval | `20` |
+| `NATS_MAX_PINGS_OUTSTANDING` | Unanswered pings tolerated before the link is stale | `2` |
+| `NATS_FLUSHER_TIMEOUT_SECONDS` | How long a write flush may block | `10` |
+| `NATS_RECONNECT_BUF_SIZE_BYTES` | Bytes buffered while disconnected; overflow fails fast and is counted | `8388608` |
+
+An unreachable NATS at startup no longer stops the producer: it comes up,
+publishes nothing, and heals in the background. Only an unparseable `NATS_URL`
+disables publishing for the run, since retrying cannot fix a typo.
+
+A missing ops-log file does not stop it either. RGW creates
+`rgw_ops_log_file_path` lazily, on its first logged operation, so a sidecar that
+wins the startup race against its own RGW finds nothing to watch. The producer
+now waits for the file, logging one notice every 30 seconds, instead of exiting;
+exiting made the container restart until RGW happened to serve a request. The
+Prometheus endpoint and the audit sink are already running during that wait, so
+the pod is scrapable before the first S3 operation arrives.
+
+For the audit sink, prysm keeps its own bounded buffer in front of
+`go-bits/audittools`, whose `Record` is a blocking send onto a 20-slot channel
+with no option to resize it. Calling that from the ops-log read loop meant a
+wedged broker stopped ingestion, metrics, NATS and rotation along with it.
+Overflow is now dropped and counted instead.
+
+The breaker covers a second failure that cannot be fixed from outside the
+library: `audittools` retries every failed publish from an unbounded in-memory
+slice. When RabbitMQ refuses connections each publish fails immediately, so that
+slice grows at the full S3 request rate until the pod is OOM-killed. prysm
+watches `audittools_failed_submissions` against
+`audittools_successful_submissions`; failures climbing while successes stay flat
+means every event is being refused, and prysm stops handing any over until
+successes move again. Those drops are counted as `sink_unavailable`.
+
+Both drop reasons mean a real hole in the audit trail. Alert on them:
+
+```promql
+sum(rate(prysm_audit_events_dropped_total{reason=~"sink_full|sink_unavailable"}[5m])) > 0
+```
+
+A pod waiting for an ops-log file that never arrives is silent otherwise, so
+alert on that too — it means a wrong `LOG_FILE_PATH` or `rgw_enable_ops_log`
+left at `false`:
+
+```promql
+min_over_time(radosgw_opslog_waiting_for_file[10m]) > 0
+```
+
+#### Opening is deliberately hard
+
+Because a trip costs up to a minute of audit trail (see below), the breaker does
+not act on a single failure. A sampling window counts as failing only once it
+sees `AUDIT_SINK_BREAKER_MIN_FAILURES` new failed submissions with no successful
+one, and it takes `AUDIT_SINK_BREAKER_FAILING_WINDOWS` consecutive such windows
+to open. Any successful submission resets the count. On a quiet cluster a lone
+transient publish error therefore changes nothing, while a sink that is refusing
+everything still trips within a few seconds, because at the full request rate
+every window clears the threshold.
+
+#### Recovery takes up to a minute, and the cooldown does not shorten it
+
+`AUDIT_SINK_BREAKER_COOLDOWN_SECONDS` sets the *minimum* time the breaker stays
+open, not how fast publishing resumes. The breaker can only see recovery when
+one of the two submission counters moves, and after an outage the first thing to
+move is `audittools`' retry of its backlog — which it attempts on a one-minute
+ticker. So a broker that comes back healthy is typically detected within 30–60
+seconds regardless of the cooldown, and events dropped in that window are
+dropped even though the sink was already up. Lowering the cooldown below the
+default does not help; raising it above 60s does delay recovery.
+
+Measured on a four-node cluster against live RGW traffic: with the sink down,
+`audittools_failed_submissions` stopped at 24 while 296 events were held back,
+and container memory stayed between 16 and 19 MiB against a 256 MiB limit with
+no restarts. The breaker reopened once, closed once, and audit returned to the
+full request rate. Recovery took 57 seconds from the breaker opening.
+
+Starting with the sink already dead costs more than losing it later. The breaker
+decides on the movement of two counters, so until it has a first sample it has no
+reason to hold anything back, and events go to `audittools` — whose `Record`
+blocks once its own 20-slot channel backs up behind a broker that is not there.
+prysm's buffer absorbs that, which is what it is for, and one sample window later
+the breaker opens and takes over. In the measured cold start the buffer filled
+5 seconds in and the breaker opened at 7 seconds, costing 159 `sink_full` drops
+and 131 failed submissions against 24 in the warm case. Memory still stayed under
+20 MiB and the pod came up `Ready` with no restarts, so the cap holds — it is
+just not the same number on a cold start.
+
+#### A successful submission is not a durable one
+
+`audittools_successful_submissions` counts events handed to the AMQP client
+without error, not events the broker has stored. `audittools` publishes without
+publisher confirms and without persistent delivery, to a queue it declares
+non-durable, so events already counted as successful are lost if RabbitMQ
+restarts. In one measured run 1110 submissions were reported successful while
+920 messages survived a broker restart — the 190 published before the outage
+were gone, with nothing in prysm's metrics to show it.
+
+Nothing in prysm can close that gap; it needs publisher confirms and persistent
+delivery in `go-bits/audittools`. Treat these counters as "sent", and size
+alerting around the fact that a broker restart can silently discard recent
+events.
 
 ### Metrics tracking
 
@@ -447,4 +570,9 @@ Full table: [metrics reference](../pkg/producers/opslog/README.md#metrics-collec
 | `radosgw_errors_by_category` | Counter | Errors by category |
 | `radosgw_requests_duration` | Histogram | Request latency distribution |
 | `audittools_successful_submissions` | Counter | Successful audit publishes |
-| `audittools_failed_submissions` | Counter | Failed audit publishes |
+| `audittools_failed_submissions` | Counter | Failed audit publishes (retried) |
+| `prysm_audit_events_dropped_total` | Counter | Audit events not published, by `reason`; `sink_full` and `sink_unavailable` are losses |
+| `prysm_nats_connected` | Gauge | `1` while the NATS connection is up |
+| `prysm_nats_connection_events_total` | Counter | Connection transitions, by `event` |
+| `prysm_nats_publish_failures_total` | Counter | Messages not published, by `kind` and `reason` |
+| `radosgw_opslog_waiting_for_file` | Gauge | `1` while waiting for the ops-log file to be created, `0` once watched |
